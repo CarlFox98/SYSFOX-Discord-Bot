@@ -25,6 +25,10 @@ import feedparser
 HELIX = "https://api.twitch.tv/helix"
 OAUTH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
 
+# Waits between tries when the YouTube feed fails. It often flips between 404,
+# 500 and 200 within seconds, so a quick second look usually works.
+FEED_RETRY_DELAYS = (2, 5)
+
 
 @dataclass
 class Stream:
@@ -192,6 +196,10 @@ class TwitchClient:
 class FeedError(RuntimeError):
     """A feed fetch failed. The message is short enough to show in Discord."""
 
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
+
 
 class YouTubeClient:
     def __init__(self, feed_url: str) -> None:
@@ -207,26 +215,14 @@ class YouTubeClient:
         """Fetch the channel RSS feed and classify each entry as Short or video.
 
         Only entries for which ``should_probe(video_id)`` is true get the
-        /shorts/ probe. Callers pass "not seen yet", so a normal poll makes ONE
+        /shorts/ probe. Callers pass "not seen yet", so a healthy poll makes ONE
         request instead of one per feed entry (the old behaviour made 11 requests
         every 5 minutes from a shared datacenter IP, which got rate-limited).
 
         Raises a short, readable error on network/parse failure so the caller
         can count it toward the YouTube degradation threshold.
         """
-        headers = {"User-Agent": "SYSFOX/1.0 (+https://github.com/CarlFox98)"}
-        try:
-            async with session.get(self._feed_url, headers=headers) as resp:
-                if resp.status >= 400:
-                    raise FeedError(f"YouTube feed returned HTTP {resp.status}")
-                raw = await resp.text()
-        except FeedError:
-            raise
-        except asyncio.TimeoutError as exc:
-            raise FeedError("YouTube feed timed out") from exc
-        except aiohttp.ClientError as exc:
-            raise FeedError(f"YouTube feed network error: {type(exc).__name__}") from exc
-
+        raw = await self._fetch_feed(session)
         parsed = feedparser.parse(raw)
         if parsed.bozo and not parsed.entries:
             raise RuntimeError("YouTube feed did not parse and had no entries")
@@ -249,6 +245,37 @@ class YouTubeClient:
                 )
             )
         return videos
+
+    async def _fetch_feed(self, session: aiohttp.ClientSession) -> str:
+        """Fetch the feed, retrying short blips. Rate limits (429) and timeouts
+        aren't retried: more requests make the first worse, and the second has
+        already waited long enough."""
+        delays = iter(FEED_RETRY_DELAYS)
+        while True:
+            try:
+                return await self._fetch_feed_once(session)
+            except FeedError as exc:
+                delay = next(delays, None)
+                if not exc.retryable or delay is None:
+                    raise
+                await asyncio.sleep(delay)
+
+    async def _fetch_feed_once(self, session: aiohttp.ClientSession) -> str:
+        headers = {"User-Agent": "SYSFOX/1.0 (+https://github.com/CarlFox98)"}
+        try:
+            async with session.get(self._feed_url, headers=headers) as resp:
+                if resp.status >= 400:
+                    raise FeedError(
+                        f"YouTube feed returned HTTP {resp.status}",
+                        retryable=resp.status == 404 or resp.status >= 500,
+                    )
+                return await resp.text()
+        except asyncio.TimeoutError as exc:
+            raise FeedError("YouTube feed timed out") from exc
+        except aiohttp.ClientError as exc:
+            raise FeedError(
+                f"YouTube feed network error: {type(exc).__name__}", retryable=True
+            ) from exc
 
     async def _is_short(self, session: aiohttp.ClientSession, video_id: str) -> bool:
         """A video is a Short if its /shorts/ URL resolves without redirecting to

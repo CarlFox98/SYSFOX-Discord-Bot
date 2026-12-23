@@ -16,7 +16,9 @@ threshold because its RSS feed 404s intermittently from datacenter IPs.
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import secrets
 import time
 from datetime import datetime, time as dtime, timezone
 
@@ -47,6 +49,9 @@ OFFLINE_POLLS_TO_END = 3
 # drop), it's treated as the same stream: the old post comes back to life and
 # nobody gets pinged twice.
 RECONNECT_GRACE = 15 * 60
+# Waits between tries when Discord answers a post with a 503. discord.py retries
+# 500, 502, 504 and 524 by itself but raises on the first 503.
+POST_RETRY_DELAYS = (2, 5, 10)
 
 
 def _parse_ts(value: str) -> datetime | None:
@@ -145,19 +150,33 @@ class NotificationsCog(commands.Cog):
         return ch if isinstance(ch, discord.abc.Messageable) else None
 
     async def _post(self, channel_id: int, role_id: int, embed: discord.Embed) -> discord.Message | None:
-        """Post a ping + embed. Returns None (never raises) if it can't, so a
-        permissions problem never kills a loop. Callers treat None as
-        'not posted yet' and retry on the next tick."""
+        """Post a ping + embed. Returns None (never raises) if Discord refuses it,
+        so a failed post never kills a loop. Callers treat None as 'not posted
+        yet' and retry on the next tick. A 503 is retried here first."""
         channel = self._channel(channel_id)
         if channel is None:
             log.warning("Notification channel %s not found", channel_id)
             return None
+        # Same nonce on every try: if a "failed" try did go through, Discord hands
+        # back that message instead of posting (and pinging) a second time.
+        nonce = secrets.token_hex(12)
+        delays = iter(POST_RETRY_DELAYS)
         try:
-            msg = await channel.send(
-                content=f"<@&{role_id}>",
-                embed=embed,
-                allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False),
-            )
+            while True:
+                try:
+                    msg = await channel.send(
+                        content=f"<@&{role_id}>",
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False),
+                        nonce=nonce,
+                    )
+                    break
+                except discord.DiscordServerError as exc:
+                    delay = next(delays, None)
+                    if exc.status != 503 or delay is None:
+                        raise
+                    log.info("Discord returned 503 for channel %s, retrying in %ss", channel_id, delay)
+                    await asyncio.sleep(delay)
             label = self._ping_labels.get(channel_id, "Other")
             self._pings[label] = self._pings.get(label, 0) + 1
             return msg
@@ -172,11 +191,17 @@ class NotificationsCog(commands.Cog):
         if now - self._post_alerted.get(channel_id, -1e9) < 3600:
             return
         self._post_alerted[channel_id] = now
+        if isinstance(exc, discord.Forbidden):
+            hint = "Check SYSFOX's permissions in that channel. I'll keep retrying."
+        elif exc.status >= 500:
+            hint = "That's a problem on Discord's side, nothing to fix here. I'll keep retrying."
+        else:
+            hint = "I'll keep retrying."
         await self._safe_alert(
             branding.dialog(
                 "⚠ Post Failed",
                 f"Couldn't post in <#{channel_id}>: `{exc.status} {str(exc.text)[:200]}`\n"
-                "Check SYSFOX's permissions in that channel. I'll keep retrying.",
+                + hint,
                 color=branding.YELLOW,
             )
         )

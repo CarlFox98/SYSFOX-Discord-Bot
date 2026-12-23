@@ -52,6 +52,7 @@ import discord  # noqa: E402
 import feeds  # noqa: E402
 from config import Config  # noqa: E402
 from cogs import giveaways as gw  # noqa: E402
+from cogs import notifications  # noqa: E402
 from cogs.admin import AdminCog  # noqa: E402
 from cogs.notifications import NotificationsCog, _digest_time, _fmt_duration  # noqa: E402
 from cogs.panel import PanelCog, RolePanel  # noqa: E402
@@ -77,6 +78,100 @@ def embed_ok(embed: discord.Embed, what: str) -> None:
     for f in embed.fields:
         if not (f.name and f.value) or len(f.name) > 256 or len(f.value) > 1024:
             check(False, f"{what}: field {f.name!r} is empty or too long")
+
+
+class FakeResponse:
+    """Just enough of an aiohttp response for feeds.py and discord.py's errors."""
+
+    def __init__(self, status: int, text: str = "") -> None:
+        self.status, self.reason, self._text = status, "smoke test", text
+
+    async def text(self) -> str:
+        return self._text
+
+    async def __aenter__(self) -> "FakeResponse":
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        return None
+
+
+class FakeSession:
+    """Answers each GET with the next status in the list."""
+
+    def __init__(self, *statuses: int) -> None:
+        self.statuses, self.calls = list(statuses), 0
+
+    def get(self, *_args, **_kwargs) -> FakeResponse:
+        self.calls += 1
+        return FakeResponse(self.statuses.pop(0), "<feed xmlns='http://www.w3.org/2005/Atom'></feed>")
+
+
+class FakeChannel:
+    """Raises each queued error in turn, then accepts the message."""
+
+    def __init__(self, *errors: Exception) -> None:
+        self.errors, self.sent = list(errors), []
+
+    async def send(self, **kwargs) -> object:
+        self.sent.append(kwargs)
+        if self.errors:
+            raise self.errors.pop(0)
+        return object()
+
+
+def discord_error(cls: type, status: int) -> discord.HTTPException:
+    return cls(FakeResponse(status), "upstream connect error")
+
+
+async def check_retries(notif: NotificationsCog) -> None:
+    """Short outages get retried quietly; alerts say what really went wrong."""
+    notifications.POST_RETRY_DELAYS = (0, 0, 0)
+    feeds.FEED_RETRY_DELAYS = (0, 0)
+    real_channel = notif._channel
+    embed = discord.Embed(title="x")
+
+    async def post(*errors: Exception) -> tuple[object, FakeChannel, FakeChannel]:
+        target, alerts = FakeChannel(*errors), FakeChannel()
+        notif._post_alerted.clear()
+        notif._channel = lambda cid: alerts if cid == notif.config.alert_channel_id else target
+        return await notif._post(12, 22, embed), target, alerts
+
+    def e503() -> discord.HTTPException:
+        return discord_error(discord.DiscordServerError, 503)
+
+    try:
+        msg, target, alerts = await post(e503())
+        check(msg is not None and len(target.sent) == 2 and not alerts.sent, "a single 503 is retried with no alert")
+        nonces = [k.get("nonce") for k in target.sent]
+        check(nonces[0] is not None and len(set(nonces)) == 1 and len(str(nonces[0])) <= 25,
+              "retries share one nonce, so Discord drops duplicates")
+        _, again, _ = await post()
+        check(again.sent[0].get("nonce") != nonces[0], "separate posts get separate nonces")
+
+        msg, target, alerts = await post(*(e503() for _ in range(4)))
+        text = alerts.sent[0]["embed"].description if alerts.sent else ""
+        check(msg is None and len(target.sent) == 4 and len(alerts.sent) == 1, "a lasting 503 gives up and alerts once")
+        check("503" in text and "permissions" not in text, "a 503 alert doesn't blame permissions")
+
+        msg, target, alerts = await post(discord_error(discord.Forbidden, 403))
+        text = alerts.sent[0]["embed"].description if alerts.sent else ""
+        check(msg is None and len(target.sent) == 1 and "permissions" in text, "a 403 alerts right away about permissions")
+    finally:
+        notif._channel = real_channel
+
+    async def poll(*statuses: int) -> tuple[bool, int]:
+        session = FakeSession(*statuses)
+        try:
+            await notif.youtube.get_recent_videos(session)
+            return True, session.calls
+        except feeds.FeedError:
+            return False, session.calls
+
+    check(await poll(200) == (True, 1), "a healthy YouTube check makes one request")
+    check(await poll(404, 500, 200) == (True, 3), "a YouTube blip is retried")
+    check(await poll(404, 404, 404) == (False, 3), "a lasting YouTube failure still counts as failed")
+    check(await poll(429) == (False, 1), "a YouTube rate limit is not retried")
 
 
 async def run() -> None:
@@ -163,6 +258,11 @@ async def run() -> None:
 
         for cog_name in ("NotificationsCog", "GiveawaysCog"):
             await bot.remove_cog(cog_name)  # stops the background loops
+
+        # --- retries --------------------------------------------------------
+        # After the loops are stopped: these checks yield to the event loop, and
+        # the loops can't run without a Discord login.
+        await check_retries(notif)
 
     await bot.health_server.stop()
 

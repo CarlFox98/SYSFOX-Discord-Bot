@@ -165,7 +165,7 @@ python tests/smoke_test.py
 
 - **YouTube is flaky from datacenter IPs.** Its RSS feed returns 404s and 5xxs
   for stretches, often in the evening (US Eastern). SYSFOX makes one request per
-  check, only flags YouTube after about an hour of straight failures
+  check (up to three if the feed errors), only flags YouTube after about an hour of straight failures
   (`FAIL_THRESHOLD_YOUTUBE`), and logs the rest quietly.
 - **First run priming.** After a fresh deploy, clips and YouTube mark whatever
   is already published as seen, so there's no burst of old pings. The next new
