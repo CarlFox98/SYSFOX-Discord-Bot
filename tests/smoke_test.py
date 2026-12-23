@@ -476,6 +476,24 @@ async def check_giveaways(bot: SysfoxBot) -> None:
     check("CODE" not in other.replies[0], "nobody else does")
 
 
+    cog.store.queue.clear()
+    result = await cog._start(prize="Unwon", code="KEEPME", fine_print="", days=3, host_id=1)
+    result["started_at"] -= 3 * 86400
+    result["ends_at"] = result["started_at"] + 3 * 86400
+    cog.store.data["last_autostart"] = ""
+    starts = len(cog.store.giveaways)
+    await cog._tick_once()
+    await cog._tick_once()
+    on_disk, _ = storage.load_json(cog.s.path)
+    check([(q["code"], q["days"]) for q in on_disk["queue"]] == [("KEEPME", 3)], "an unwon prize goes back in the queue")
+    check(len(cog.store.giveaways) == starts, "and doesn't restart the same month")
+    check("KEEPME" not in str([k.get("content") for k in log_ch.sent + post.sent]), "its code is never posted")
+    dec, nov = gw.datetime(2026, 12, 5), gw.datetime(2026, 11, 5)
+    check((gw.next_month(dec), gw.next_month(nov)) == ("2027-01", "2026-12"), "next month rolls over the year")
+    queue = [{"not_before": "2027-01"}, {}]
+    check((gw.next_queued(queue, "2026-12"), gw.next_queued(queue, "2027-01")) == (1, 0), "other prizes can go first")
+
+
 def check_storage() -> None:
     path = os.path.join(TMP, "broken.json")
     with open(path, "w", encoding="utf-8") as fh:

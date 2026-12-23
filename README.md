@@ -26,6 +26,8 @@ Windows 98 look.
   the entry rules, draws a random winner, hands them the code privately with a
   Claim button, and rerolls on its own if nobody claims in 48 hours.
 - 🗓️ `/giveaway queue` lines up prizes that auto-start on the 1st of each month.
+- ♻️ If nobody eligible entered, the prize and its code go back in the queue for
+  the next month.
 - 📝 Every step is logged to the mod log. Codes are never logged or posted.
 
 **Keeping an eye on itself**

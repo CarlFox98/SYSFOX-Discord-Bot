@@ -160,6 +160,19 @@ def draw(g: dict[str, Any], rng: secrets.SystemRandom | None = None) -> int | No
     return (rng or secrets.SystemRandom()).choice(pool)
 
 
+def next_month(now: datetime) -> str:
+    """The month after ``now``, as "2027-01"."""
+    return f"{now.year + now.month // 12}-{now.month % 12 + 1:02d}"
+
+
+def next_queued(queue: list[dict[str, Any]], month_key: str) -> int | None:
+    """Position of the first queued prize that may start this month."""
+    for i, item in enumerate(queue):
+        if item.get("not_before", "") <= month_key:
+            return i
+    return None
+
+
 def joined_long_enough(joined_at: datetime | None, min_days: int, now: float | None = None) -> bool:
     if min_days <= 0:
         return True
@@ -353,6 +366,7 @@ class GiveawaysCog(commands.Cog):
             "channel_id": self.s.channel_id,
             "message_id": None,
             "started_at": int(time.time()),
+            "days": days,
             "ends_at": int(time.time()) + days * 86400,
             "entrants": [],
             "past_winners": [],
@@ -450,6 +464,17 @@ class GiveawaysCog(commands.Cog):
         if winner is None:
             g["status"] = "no_winner"
             g["winner_id"] = None
+            # Nobody won it, so the prize goes back in the queue. Not before next
+            # month, or it could auto-start again within a minute.
+            requeued = bool(g.get("code"))
+            if requeued:
+                self.store.queue.append({
+                    "prize": g["prize"], "code": g["code"], "fine_print": g.get("fine_print", ""),
+                    "days": g.get("days"),  # None means the default length
+                    "host_id": g["host_id"], "queued_at": int(time.time()),
+                    "not_before": next_month(self.s.now_local()),
+                })
+                g["code"] = None
             self.store.save()
             await self._refresh_post(g)
             if ch is not None:
@@ -459,7 +484,11 @@ class GiveawaysCog(commands.Cog):
                     )
                 except resilience.DISCORD_ERRORS as exc:
                     log.warning("Could not post the end of %s: %s", g["id"], resilience.describe(exc))
-            await self._log(f"`{g['id']}` ended with no eligible winner{reason}")
+            await self._log(
+                f"`{g['id']}` ended with no eligible winner{reason}."
+                + (" The prize and its code are back in the queue for next month. "
+                   "`/giveaway unqueue` removes it." if requeued else "")
+            )
             return
 
         g["status"] = "awaiting_claim"
@@ -662,11 +691,12 @@ class GiveawaysCog(commands.Cog):
             return
         async with self.lock:
             # Both can have changed while waiting for the lock.
-            if not self.store.queue or self.store.running() is not None:
+            position = next_queued(self.store.queue, month_key)
+            if position is None or self.store.running() is not None:
                 return
             # Only in memory until _start saves it together with the new giveaway,
             # so a crash or a failed post can't lose the prize and its code.
-            item = self.store.queue.pop(0)
+            item = self.store.queue.pop(position)
             before = self.store.data.get("last_autostart", "")
             self.store.data["last_autostart"] = month_key
             result: dict[str, Any] | str = "unexpected error, see the bot log"
@@ -677,7 +707,7 @@ class GiveawaysCog(commands.Cog):
                 )
             finally:
                 if isinstance(result, str) and self.store.running() is None:
-                    self.store.queue.insert(0, item)
+                    self.store.queue.insert(position, item)
                     self.store.data["last_autostart"] = before
         if isinstance(result, str):
             # It's tried again every minute, so don't log every failure.
