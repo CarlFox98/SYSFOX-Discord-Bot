@@ -12,6 +12,7 @@ Run it locally with:  python tests/smoke_test.py
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import os
 import sys
 import tempfile
@@ -83,8 +84,11 @@ def embed_ok(embed: discord.Embed, what: str) -> None:
 class FakeResponse:
     """Just enough of an aiohttp response for feeds.py and discord.py's errors."""
 
-    def __init__(self, status: int, text: str = "") -> None:
-        self.status, self.reason, self._text = status, "smoke test", text
+    def __init__(self, status: int, text: str = "", data: dict | None = None) -> None:
+        self.status, self.reason, self._text, self._data = status, "smoke test", text, data
+
+    async def json(self) -> dict | None:
+        return self._data
 
     async def text(self) -> str:
         return self._text
@@ -172,6 +176,88 @@ async def check_retries(notif: NotificationsCog) -> None:
     check(await poll(404, 500, 200) == (True, 3), "a YouTube blip is retried")
     check(await poll(404, 404, 404) == (False, 3), "a lasting YouTube failure still counts as failed")
     check(await poll(429) == (False, 1), "a YouTube rate limit is not retried")
+
+
+class FakeYouTube:
+    """A feed that always answers ``feed`` and an API that always answers ``api``."""
+
+    def __init__(self, feed: int, api: int, items: list[dict] | None = None) -> None:
+        self.feed, self.api, self.items, self.api_calls = feed, api, items or [], []
+
+    def get(self, url: str, **kwargs) -> FakeResponse:
+        if "googleapis.com" in url:
+            self.api_calls.append((url, kwargs))
+            return FakeResponse(self.api, data={"items": self.items})
+        if "/shorts/" in url:
+            return FakeResponse(303)
+        return FakeResponse(self.feed, "<feed xmlns='http://www.w3.org/2005/Atom'></feed>")
+
+
+def api_item(vid: str, title: str, age: float | None) -> dict:
+    details = {"videoId": vid}
+    if age is not None:
+        details["videoPublishedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age))
+    return {"snippet": {"title": title}, "contentDetails": details}
+
+
+async def check_youtube_backup(notif: NotificationsCog) -> None:
+    """The YouTube API steps in when the feed is down, and only then."""
+    feeds.FEED_RETRY_DELAYS = (0, 0)
+    real = notif.youtube, notif.session, notif._post
+    posted: list[str] = []
+
+    async def fake_post(_channel, _role, embed: discord.Embed) -> object:
+        posted.append(embed.fields[0].value)
+        return object()
+
+    async def poll(session: FakeYouTube, key: str = "test-key") -> object:
+        notif.youtube = feeds.YouTubeClient(
+            notif.config.youtube_feed_url, channel_id=notif.config.youtube_channel_id, api_key=key
+        )
+        notif.session = session
+        notif._reset_stats()
+        notif._backup_error, notif._backup_tested_at = "", None
+        await notif.youtube_loop.coro(notif)
+        return next(f.value for f in notif.build_digest().fields if f.name == "YouTube")
+
+    notif._post = fake_post
+    notif.state.set_primed("youtube")
+    items = [
+        api_item("old", "Old upload", 30 * 86400),
+        api_item("hidden", "Private video", None),
+        api_item("first", "First", 7200),
+        api_item("second", "Second", 3600),
+    ]
+    try:
+        session = FakeYouTube(404, 200, items)
+        report = await poll(session)
+        check(posted == ["First", "Second"], f"backup posts new uploads in order, skips old and private ones ({posted})")
+        check("1/1" in report and "backup used 1x" in report, "a check saved by the backup counts as OK")
+        url, kwargs = session.api_calls[0]
+        check("test-key" not in url + str(kwargs.get("params")) and "test-key" in str(kwargs.get("headers")),
+              "the API key is sent in a header, never in the URL")
+        check(kwargs["params"]["playlistId"] == "UUIJQfv1gmlQrdtmIyq170_g", "backup reads the uploads playlist")
+        await poll(FakeYouTube(404, 200, items))
+        check(len(posted) == 2, "backup never announces a video twice")
+
+        session = FakeYouTube(404, 200, items)
+        report = await poll(session, key="")
+        check("0/1" in report and not session.api_calls and "backup" not in report, "without a key it's RSS only")
+        report = await poll(FakeYouTube(404, 403))
+        check("0/1" in report and "HTTP 403" in notif.h_youtube.last_error, "both sources down counts as failed")
+        check("test-key" not in notif.h_youtube.last_error, "the key never shows up in an error")
+
+        session = FakeYouTube(200, 403)
+        report = await poll(session)
+        check("1/1" in report and "🟡" in report and "not working" in report, "a bad key shows up while the feed is fine")
+        await notif.youtube_loop.coro(notif)
+        check(len(session.api_calls) == 1, "a healthy feed only tests the backup about once a day")
+        report = await poll(FakeYouTube(200, 200))
+        check("🟢" in report and "backup ready" in report, "a working key shows as ready")
+        check("test-key" not in repr(dataclasses.replace(notif.config, youtube_api_key="test-key")),
+              "printing the config doesn't show the key")
+    finally:
+        notif.youtube, notif.session, notif._post = real
 
 
 async def run() -> None:
@@ -263,6 +349,7 @@ async def run() -> None:
         # After the loops are stopped: these checks yield to the event loop, and
         # the loops can't run without a Discord login.
         await check_retries(notif)
+        await check_youtube_backup(notif)
 
     await bot.health_server.stop()
 

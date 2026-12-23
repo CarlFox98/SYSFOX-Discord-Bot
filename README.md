@@ -60,7 +60,7 @@ config.py               loads and validates env vars
 branding.py             Win98 palette and embed helpers
 state.py                "already announced" tracking and the live post
 health.py               health tracking and the /health server
-feeds.py                Twitch (Helix) and YouTube (RSS) fetching
+feeds.py                Twitch (Helix) and YouTube (RSS, API backup) fetching
 cogs/notifications.py   polling loops, go-live post, alerts, daily report
 cogs/streamtools.py     /delay and /cancelstream
 cogs/giveaways.py       /giveaway and the claim flow
@@ -87,7 +87,14 @@ Where to get the values:
   gives you a Client ID and Client Secret. It uses app credentials, so no
   Twitch login is needed.
 - **YouTube:** just the channel ID (`UCIJQfv1gmlQrdtmIyq170_g`). SYSFOX reads
-  the public RSS feed, so there's no API key.
+  the public RSS feed, so no API key is required.
+- **YouTube backup (optional, recommended):** set `YOUTUBE_API_KEY` and SYSFOX
+  switches to the YouTube Data API whenever the feed is down. In the
+  [Google Cloud console](https://console.cloud.google.com/), make a project,
+  enable **YouTube Data API v3**, then create an API key under **APIs &
+  Services → Credentials** and restrict it to that API. It's free at this
+  usage: one unit per backup check, out of 10,000 a day. `/config` and the daily
+  report say whether the key works.
 
 SYSFOX needs **Manage Roles**, and its role has to sit **above** the ping roles
 in Server Settings → Roles, or it can't hand them out. It also needs to be able
@@ -166,7 +173,10 @@ python tests/smoke_test.py
 - **YouTube is flaky from datacenter IPs.** Its RSS feed returns 404s and 5xxs
   for stretches, often in the evening (US Eastern). SYSFOX makes one request per
   check (up to three if the feed errors), only flags YouTube after about an hour of straight failures
-  (`FAIL_THRESHOLD_YOUTUBE`), and logs the rest quietly.
+  (`FAIL_THRESHOLD_YOUTUBE`), and logs the rest quietly. With
+  `YOUTUBE_API_KEY` set, a check only fails if the feed *and* the API are down.
+- **Old uploads.** A video published more than 7 days ago is never pinged, even
+  if SYSFOX hasn't seen it before.
 - **First run priming.** After a fresh deploy, clips and YouTube mark whatever
   is already published as seen, so there's no burst of old pings. The next new
   upload or clip posts normally.
