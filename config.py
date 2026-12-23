@@ -10,7 +10,7 @@ re-installs and never live in the git repo. For local development you can drop a
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # Optional: load a local .env for development. In production (bot-hosting.net) the
 # variables are already in the environment, so a missing .env is not an error.
@@ -60,7 +60,7 @@ class Config:
     twitch_client_secret: str
     twitch_login: str  # e.g. "NeoTheFox98"
 
-    # --- YouTube (RSS feed, no API key required) ---
+    # --- YouTube (RSS feed; an API key is optional, see youtube_api_key) ---
     youtube_channel_id: str  # e.g. "UCIJQfv1gmlQrdtmIyq170_g"
 
     # --- Destination channels ---
@@ -90,6 +90,10 @@ class Config:
     fail_threshold_twitch: int = 3
     fail_threshold_clips: int = 3
     fail_threshold_youtube: int = 12
+
+    # Optional YouTube Data API key. Only used when the RSS feed is down.
+    # repr=False keeps it out of logs if the config ever gets printed.
+    youtube_api_key: str = field(default="", repr=False)
 
     # Daily report in the alert channel (local time, 24h clock).
     digest_enabled: bool = True
@@ -128,6 +132,7 @@ class Config:
             poll_interval_youtube=_int("POLL_INTERVAL_YOUTUBE", default=300),
             state_path=_opt("STATE_PATH", "data/state.json"),
             fail_threshold_youtube=_int("FAIL_THRESHOLD_YOUTUBE", default=12),
+            youtube_api_key=_opt("YOUTUBE_API_KEY"),
             digest_enabled=_opt("DIGEST_ENABLED", "1").lower() not in ("0", "false", "no", "off"),
             digest_hour=min(23, max(0, _int("DIGEST_HOUR", default=9))),
             digest_tz=_opt("DIGEST_TZ", "America/New_York"),

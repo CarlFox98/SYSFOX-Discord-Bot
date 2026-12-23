@@ -194,10 +194,12 @@ class AdminCog(commands.Cog):
     @app_commands.checks.has_permissions(manage_guild=True)
     async def _cmd_config(self, interaction: discord.Interaction) -> None:
         c = self.config
+        notif = self.bot.get_cog("NotificationsCog")
         lines = [
             f"**Guild ID:** `{c.guild_id}`",
             f"**Twitch login:** `{c.twitch_login}`",
             f"**YouTube channel:** `{c.youtube_channel_id}`",
+            f"**YouTube backup:** {notif.backup_status() if notif else 'not loaded'}",
             f"**Health port:** `{c.health_port}`",
             f"**Poll intervals:** live {c.poll_interval_live}s / clips: {c.poll_interval_clips}s / YouTube: {c.poll_interval_youtube}s",
             f"**State path:** `{c.state_path}`",

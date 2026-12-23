@@ -33,7 +33,7 @@ except ImportError:  # pragma: no cover
 
 import branding
 from config import Config
-from feeds import Clip, Stream, TwitchClient, Video, YouTubeClient
+from feeds import Clip, FeedError, Stream, TwitchClient, Video, YouTubeClient
 from health import HealthTracker
 from state import State
 
@@ -49,6 +49,12 @@ OFFLINE_POLLS_TO_END = 3
 # drop), it's treated as the same stream: the old post comes back to life and
 # nobody gets pinged twice.
 RECONNECT_GRACE = 15 * 60
+# How often to test the YouTube backup while it isn't needed.
+BACKUP_TEST_INTERVAL = 20 * 3600
+BACKUP_RETEST_INTERVAL = 3600  # after a failed test
+# Uploads the backup lists that are older than this are not pinged. It doesn't
+# always list the same videos as the RSS feed, so an old one can turn up.
+MAX_UPLOAD_AGE = 7 * 86400
 # Waits between tries when Discord answers a post with a 503. discord.py retries
 # 500, 502, 504 and 524 by itself but raises on the first 503.
 POST_RETRY_DELAYS = (2, 5, 10)
@@ -120,7 +126,15 @@ class NotificationsCog(commands.Cog):
         self.twitch = TwitchClient(
             config.twitch_client_id, config.twitch_client_secret, config.twitch_login
         )
-        self.youtube = YouTubeClient(config.youtube_feed_url)
+        self.youtube = YouTubeClient(
+            config.youtube_feed_url,
+            channel_id=config.youtube_channel_id,
+            api_key=config.youtube_api_key,
+        )
+        # Daily test of the YouTube backup, so a bad key shows up in the report
+        # instead of on the day the feed goes down.
+        self._backup_error = ""
+        self._backup_tested_at: float | None = None
 
         self.h_live = tracker.register("twitch_live", config.fail_threshold_twitch)
         self.h_clips = tracker.register("twitch_clips", config.fail_threshold_clips)
@@ -503,10 +517,17 @@ class NotificationsCog(commands.Cog):
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("YouTube poll failed: %s", exc)
+            if self.youtube.has_backup and isinstance(exc, FeedError):
+                self._backup_error, self._backup_tested_at = str(exc), time.monotonic()
             await self._report(self.h_youtube, ok=False, error=str(exc) or type(exc).__name__)
             return
 
         await self._report(self.h_youtube, ok=True)
+        if self.youtube.used_backup:
+            self._backup_checks += 1
+            self._backup_error, self._backup_tested_at = "", time.monotonic()
+        else:
+            await self._test_backup()
 
         if not self.state.is_primed("youtube"):
             self.state.seed_seen("seen_videos", [v.id for v in videos])
@@ -516,6 +537,13 @@ class NotificationsCog(commands.Cog):
         for video in reversed(videos):
             if self.state.has_seen("seen_videos", video.id):
                 continue
+            published = _parse_ts(video.published)
+            if (
+                self.youtube.used_backup
+                and published is not None
+                and time.time() - published.timestamp() > MAX_UPLOAD_AGE
+            ):
+                continue  # not marked as seen: if it's really new, the feed will list it
             if video.is_short:
                 msg = await self._post(
                     self.config.shorts_channel_id, self.config.shorts_role_id, self.video_embed(video)
@@ -528,11 +556,36 @@ class NotificationsCog(commands.Cog):
                 break  # retry next tick, keep order
             self.state.remember_video(video.id)
 
+    async def _test_backup(self) -> None:
+        """Try the YouTube backup about once a day while the feed is healthy."""
+        now = time.monotonic()
+        wait = BACKUP_RETEST_INTERVAL if self._backup_error else BACKUP_TEST_INTERVAL
+        if not self.youtube.has_backup or (
+            self._backup_tested_at is not None and now - self._backup_tested_at < wait
+        ):
+            return
+        self._backup_tested_at = now
+        try:
+            await self.youtube.uploads_from_api(self.session)
+            self._backup_error = ""
+        except FeedError as exc:
+            log.warning("YouTube backup test failed: %s", exc)
+            self._backup_error = str(exc)
+
+    def backup_status(self) -> str:
+        """One line on the YouTube backup, for the daily report and /config."""
+        if not self.youtube.has_backup:
+            return "off (no YOUTUBE_API_KEY)"
+        if self._backup_error:
+            return f"not working: {self._backup_error}"
+        return "ready" if self._backup_tested_at is not None else "not tested yet"
+
     # --- DAILY DIGEST -------------------------------------------------------
     def _reset_stats(self) -> None:
         self._stats: dict[str, dict[str, int]] = {}
         self._pings: dict[str, int] = {}
         self._alerts_sent = 0
+        self._backup_checks = 0
         self._stats_since = time.time()
 
     def build_digest(self) -> discord.Embed:
@@ -557,6 +610,14 @@ class NotificationsCog(commands.Cog):
                 extra = f"\nlongest outage {longest}"
             else:
                 icon, extra = "🟢", ""
+            if name == "youtube" and self.youtube.has_backup:
+                if self._backup_checks:
+                    extra += f"\nbackup used {self._backup_checks}x"
+                extra += f"\nbackup {self.backup_status()}"
+                if self._backup_error and icon == "🟢":
+                    icon = "🟡"
+                    if worst == branding.LIME:
+                        worst = branding.YELLOW
             value = f"{icon} {st['ok']}/{total} checks OK{extra}" if total else "⚪ no checks yet"
             embed.add_field(name=label, value=value, inline=True)
 
