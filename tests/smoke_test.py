@@ -197,7 +197,7 @@ class FakeYouTube:
         self.feed, self.api, self.items, self.api_calls = feed, api, items or [], []
 
     def get(self, url: str, **kwargs) -> FakeResponse:
-        if "googleapis.com" in url:
+        if url == feeds.YOUTUBE_PLAYLIST_ITEMS:
             self.api_calls.append((url, kwargs))
             return FakeResponse(self.api, data={"items": self.items})
         if "/shorts/" in url:
