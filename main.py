@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import logging
 import sys
+import time
 
 import aiohttp
 import discord
 from discord.ext import commands
 
+import resilience
 from config import Config, ConfigError
 from health import HealthServer, HealthTracker
 from state import State
@@ -48,8 +50,12 @@ class SysfoxBot(commands.Bot):
         # Hard timeout so one hung request can't stall a notification loop.
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
 
-        await self.health_server.start()
-        log.info("Health endpoint listening on :%d/health", self.config.health_port)
+        try:
+            await self.health_server.start()
+            log.info("Health endpoint listening on :%d/health", self.config.health_port)
+        except OSError as exc:
+            # Port taken. Monitoring is down, but the bot itself can still run.
+            log.error("Health endpoint could not start on :%d: %s", self.config.health_port, exc)
 
         # Persistent panel view: must be added before we connect so button
         # clicks on an already-posted panel are handled after a restart.
@@ -67,8 +73,12 @@ class SysfoxBot(commands.Bot):
         # Sync commands to the guild for instant (non-1-hour-delayed) availability.
         guild = discord.Object(id=self.config.guild_id)
         self.tree.copy_global_to(guild=guild)
-        await self.tree.sync(guild=guild)
-        log.info("Slash commands synced to guild %d", self.config.guild_id)
+        try:
+            await resilience.with_retry(lambda: self.tree.sync(guild=guild), "Command sync")
+            log.info("Slash commands synced to guild %d", self.config.guild_id)
+        except resilience.DISCORD_ERRORS as exc:
+            # Discord still has the commands from the last sync, so carry on.
+            log.error("Slash command sync failed: %s", resilience.describe(exc))
 
     async def on_ready(self) -> None:
         self.tracker.guild_count = len(self.guilds)
@@ -86,6 +96,11 @@ class SysfoxBot(commands.Bot):
         await super().close()
 
 
+# Waits between startup attempts while Discord is unreachable.
+STARTUP_DELAY = 15
+STARTUP_DELAY_MAX = 300
+
+
 def main() -> int:
     try:
         config = Config.load()
@@ -95,13 +110,24 @@ def main() -> int:
                   "(or your local .env) and restart.")
         return 1
 
-    bot = SysfoxBot(config)
-    try:
-        bot.run(config.discord_token, log_handler=None)
-    except discord.LoginFailure:
-        log.error("Discord rejected the token. Check DISCORD_TOKEN.")
-        return 1
-    return 0
+    delay = STARTUP_DELAY
+    while True:
+        # A closed bot can't be started again, so each attempt gets a new one.
+        bot = SysfoxBot(config)
+        try:
+            bot.run(config.discord_token, log_handler=None)
+            return 0
+        except discord.LoginFailure:
+            log.error("Discord rejected the token. Check DISCORD_TOKEN.")
+            return 1
+        except (*resilience.DISCORD_ERRORS, discord.GatewayNotFound) as exc:
+            rate_limited = isinstance(exc, discord.HTTPException) and exc.status == 429
+            if not (rate_limited or resilience.is_outage(exc) or isinstance(exc, discord.GatewayNotFound)):
+                raise
+            wait = STARTUP_DELAY_MAX if rate_limited else delay
+            log.error("Can't reach Discord (%s), trying again in %ss", resilience.describe(exc), wait)
+            time.sleep(wait)
+            delay = min(delay * 2, STARTUP_DELAY_MAX)
 
 
 if __name__ == "__main__":

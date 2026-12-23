@@ -17,6 +17,7 @@ import os
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -49,11 +50,14 @@ os.environ.update(
 
 import aiohttp  # noqa: E402
 import discord  # noqa: E402
+from aiohttp import web  # noqa: E402
 
 import feeds  # noqa: E402
+import main as main_module  # noqa: E402
+import resilience  # noqa: E402
+import storage  # noqa: E402
 from config import Config  # noqa: E402
 from cogs import giveaways as gw  # noqa: E402
-from cogs import notifications  # noqa: E402
 from cogs.admin import AdminCog  # noqa: E402
 from cogs.notifications import NotificationsCog, _digest_time, _fmt_duration  # noqa: E402
 from cogs.panel import PanelCog, RolePanel  # noqa: E402
@@ -84,7 +88,8 @@ def embed_ok(embed: discord.Embed, what: str) -> None:
 class FakeResponse:
     """Just enough of an aiohttp response for feeds.py and discord.py's errors."""
 
-    def __init__(self, status: int, text: str = "", data: dict | None = None) -> None:
+    def __init__(self, status: int, text: str = "", data: dict | None = None, location: str = "") -> None:
+        self.headers = {"Location": location} if location else {}
         self.status, self.reason, self._text, self._data = status, "smoke test", text, data
 
     async def json(self) -> dict | None:
@@ -111,17 +116,27 @@ class FakeSession:
         return FakeResponse(self.statuses.pop(0), "<feed xmlns='http://www.w3.org/2005/Atom'></feed>")
 
 
-class FakeChannel:
+class FakeChannel(discord.abc.Messageable):
     """Raises each queued error in turn, then accepts the message."""
 
     def __init__(self, *errors: Exception) -> None:
         self.errors, self.sent = list(errors), []
+        self.edit_errors: list[Exception] = []
+        self.edits: list[dict] = []
 
     async def send(self, **kwargs) -> object:
         self.sent.append(kwargs)
         if self.errors:
             raise self.errors.pop(0)
-        return object()
+        return SimpleNamespace(id=len(self.sent), jump_url="https://discord.com/x")
+
+    def get_partial_message(self, _id: int) -> SimpleNamespace:
+        return SimpleNamespace(edit=self.edit)
+
+    async def edit(self, **kwargs) -> None:
+        self.edits.append(kwargs)
+        if self.edit_errors:
+            raise self.edit_errors.pop(0)
 
 
 def discord_error(cls: type, status: int) -> discord.HTTPException:
@@ -130,7 +145,7 @@ def discord_error(cls: type, status: int) -> discord.HTTPException:
 
 async def check_retries(notif: NotificationsCog) -> None:
     """Short outages get retried quietly; alerts say what really went wrong."""
-    notifications.POST_RETRY_DELAYS = (0, 0, 0)
+    resilience.RETRY_DELAYS = (0, 0, 0)
     feeds.FEED_RETRY_DELAYS = (0, 0)
     real_channel = notif._channel
     embed = discord.Embed(title="x")
@@ -140,9 +155,6 @@ async def check_retries(notif: NotificationsCog) -> None:
         notif._post_alerted.clear()
         notif._channel = lambda cid: alerts if cid == notif.config.alert_channel_id else target
         return await notif._post(12, 22, embed), target, alerts
-
-    def e503() -> discord.HTTPException:
-        return discord_error(discord.DiscordServerError, 503)
 
     try:
         msg, target, alerts = await post(e503())
@@ -189,7 +201,7 @@ class FakeYouTube:
             self.api_calls.append((url, kwargs))
             return FakeResponse(self.api, data={"items": self.items})
         if "/shorts/" in url:
-            return FakeResponse(303)
+            return FakeResponse(303, location="https://www.youtube.com/watch?v=x")
         return FakeResponse(self.feed, "<feed xmlns='http://www.w3.org/2005/Atom'></feed>")
 
 
@@ -258,6 +270,221 @@ async def check_youtube_backup(notif: NotificationsCog) -> None:
               "printing the config doesn't show the key")
     finally:
         notif.youtube, notif.session, notif._post = real
+
+
+def e503() -> discord.HTTPException:
+    return discord_error(discord.DiscordServerError, 503)
+
+
+async def check_outages(notif: NotificationsCog) -> None:
+    """Loops survive surprises, and a lost alert or edit gets another go."""
+    real = notif._channel, notif.twitch
+    alerts, live = FakeChannel(), FakeChannel()
+    notif._channel = lambda cid: alerts if cid == notif.config.alert_channel_id else live
+
+    async def offline(_session) -> None:
+        return None
+
+    async def explode(_session) -> list:
+        return [None]  # not a clip: breaks the loop body after the fetch
+
+    async def no_vod(_session, _id) -> None:
+        return None
+
+    notif.twitch = SimpleNamespace(get_live_stream=offline, get_recent_clips=explode, get_vod_url=no_vod)
+    try:
+        notif.state.set_primed("clips")
+        await notif.clips_loop.coro(notif)
+        await notif.clips_loop.coro(notif)
+        check(len(alerts.sent) == 1 and "Unexpected Error" in alerts.sent[0]["embed"].title,
+              "a surprise error doesn't kill a loop, and alerts once")
+
+        alerts.sent.clear()
+        alerts.errors = [discord_error(discord.Forbidden, 403)]
+        health = notif.tracker.register("smoke", 1)
+        for _ in range(3):
+            await notif._report(health, ok=False, error="x")
+        check(len(alerts.sent) == 2, "an outage warning that couldn't be posted is tried again, then sent once")
+
+        notif.state.set_live(5, "s1")
+        notif._offline_streak = 0
+        live.edit_errors = [e503() for _ in range(4)]
+        for _ in range(3):
+            await notif.live_loop.coro(notif)
+        check(notif.state.live_stream_id == "s1", "a failed 'stream ended' edit keeps the post tracked")
+        await notif.live_loop.coro(notif)
+        check(notif.state.live_stream_id is None and "Ended" in live.edits[-1]["embed"].title,
+              "and is finished on the next check")
+
+        notif.state.set_live(5, "s1")
+        notif._last_ended = None
+        notif._offline_streak, notif._offline_since = 9, time.time() - 86400
+        check(notif._reconnect_target("s1") is None, "yesterday's stuck post is not reused for a new stream")
+    finally:
+        notif._offline_streak = 0
+        notif.state.set_live(None, None)
+        notif._channel, notif.twitch = real
+
+
+async def check_feeds() -> None:
+    """Twitch errors never carry secrets, and Shorts detection retries."""
+
+    class Session:
+        def __init__(self, *answers) -> None:
+            self.answers, self.urls = list(answers), []
+
+        def get(self, url: str, **_kwargs):
+            self.urls.append(url)
+            answer = self.answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    hits: list[str] = []
+
+    async def deny(request):
+        hits.append(str(request.url))
+        return web.Response(status=503)
+
+    app = web.Application()
+    app.router.add_post("/token", deny)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    real_url = feeds.OAUTH_TOKEN_URL
+    feeds.OAUTH_TOKEN_URL = f"http://127.0.0.1:{runner.addresses[0][1]}/token"
+    try:
+        async with aiohttp.ClientSession() as session:
+            try:
+                await feeds.TwitchClient("id", "TOPSECRET", "x").get_live_stream(session)
+                error = ""
+            except Exception as exc:  # noqa: BLE001
+                error = repr(exc) + str(exc)
+        check("503" in error and "TOPSECRET" not in error + hits[0], "a Twitch login outage doesn't leak the secret")
+    finally:
+        feeds.OAUTH_TOKEN_URL = real_url
+        await runner.cleanup()
+
+    yt = feeds.YouTubeClient("https://example.com")
+    watch = FakeResponse(303, location="https://www.youtube.com/watch?v=x")
+    consent = FakeResponse(302, location="https://consent.youtube.com/m?continue=https://www.youtube.com/watch")
+    check(await yt._is_short(Session(asyncio.TimeoutError(), FakeResponse(429), FakeResponse(200)), "v"),
+          "an unclear Shorts check is retried")
+    session = Session(watch)
+    check(not await yt._is_short(session, "v") and len(session.urls) == 1, "a clear 'not a Short' isn't")
+    session = Session(consent, consent, consent)
+    check(not await yt._is_short(session, "v") and len(session.urls) == 3, "a consent page isn't a clear answer")
+
+    twitch = feeds.TwitchClient("id", "secret", "x")
+    twitch._broadcaster_id, twitch._token, twitch._token_expiry = "1", "t", time.time() + 9999
+    data = {"data": [{"id": "popular", "created_at": "2026-01-01T00:00:00Z"}, {"id": "new", "created_at": "2026-01-02T00:00:00Z"}]}
+    clips = await twitch.get_recent_clips(Session(FakeResponse(200, data=data)))
+    check([c.id for c in clips] == ["new", "popular"], "clips are sorted by date, not by views")
+
+
+class FakeInteraction:
+    def __init__(self, user) -> None:
+        self.user, self.deferred, self.replies = user, False, []
+        self.response = SimpleNamespace(defer=self._defer)
+        self.followup = SimpleNamespace(send=self._send)
+
+    async def _defer(self, **_kwargs) -> None:
+        self.deferred = True
+
+    async def _send(self, text: str, **_kwargs) -> None:
+        assert self.deferred, "replied before deferring"
+        self.replies.append(text)
+
+
+async def check_stream_commands(config: Config) -> None:
+    channel = FakeChannel(e503())
+    fake_bot = SimpleNamespace(get_channel=lambda _id: channel)
+    cog = StreamToolsCog(fake_bot, config)
+    it = FakeInteraction(None)
+    await cog._announce(it, discord.Embed(title="x"), True)
+    check(len(channel.sent) == 2 and "Posted" in it.replies[0], "/delay rides out a 503")
+
+
+async def check_giveaways(bot: SysfoxBot) -> None:
+    """An outage can't lose a prize, a winner, or the time to claim."""
+    cog = gw.GiveawaysCog(SimpleNamespace(get_guild=lambda _id: None, get_user=lambda _id: dm, config=bot.config))
+    cog.s.autostart_day, cog.s.autostart_hour = 1, 0
+    post, log_ch, dm = FakeChannel(), FakeChannel(), FakeChannel()
+    cog._channel = lambda cid: log_ch if cid == cog.s.log_channel_id else post
+
+    cog.store.queue.append({"prize": "Game", "code": "CODE", "host_id": 1, "days": 1})
+    cog.store.save()
+    post.errors = [e503() for _ in range(8)]
+    await cog._maybe_autostart()
+    await cog._maybe_autostart()
+    on_disk, _ = storage.load_json(cog.s.path)
+    check(len(cog.store.queue) == 1 and on_disk["queue"][0]["code"] == "CODE" and not cog.store.giveaways,
+          "a failed auto-start keeps the prize and its code")
+    check(len(log_ch.sent) == 1, "a failing auto-start is logged once, not every minute")
+    await cog._maybe_autostart()
+    on_disk, _ = storage.load_json(cog.s.path)
+    check(not cog.store.queue and not on_disk["queue"] and len(on_disk["giveaways"]) == 1,
+          "it starts once Discord is back")
+
+    g = cog.store.running()
+    g["entrants"], g["ends_at"] = [7], 0
+    post.errors = [e503() for _ in range(4)]
+    dm.errors = [discord_error(discord.Forbidden, 403)]
+    await cog._tick_once()
+    check(g["status"] == "awaiting_claim" and g["announce_id"] is None, "a winner is drawn even if the post fails")
+    g["winner_deadline"] = 1
+    post.errors = [e503() for _ in range(4)]
+    await cog._tick_once()
+    check(g["winner_id"] == 7, "a winner who was never told isn't rerolled")
+    await cog._tick_once()
+    check(g["announce_id"] is not None and g["winner_deadline"] > time.time() + 3600,
+          "the winner is announced later, with the full time to claim")
+    sent = len(post.sent)
+    await cog._tick_once()
+    check(len(post.sent) == sent, "and only once")
+
+    winner = FakeInteraction(SimpleNamespace(id=7))
+    await cog.handle_claim(winner, g["id"])
+    check("CODE" in winner.replies[0] and g["status"] == "claimed", "the winner gets the code")
+    other = FakeInteraction(SimpleNamespace(id=8))
+    await cog.handle_claim(other, g["id"])
+    check("CODE" not in other.replies[0], "nobody else does")
+
+
+def check_storage() -> None:
+    path = os.path.join(TMP, "broken.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write('{"queue": [{"code": "CODE"')
+    store = gw.GiveawayStore(path)
+    store.save()
+    kept = [f for f in os.listdir(TMP) if f.startswith("broken.json.unreadable-")]
+    check(bool(store.problem) and len(kept) == 1, "an unreadable giveaway file is reported and kept")
+    check("CODE" in open(os.path.join(TMP, kept[0]), encoding="utf-8").read(), "with its codes still in it")
+
+
+def check_startup() -> None:
+    """If Discord is down when the host starts the bot, it waits and tries again."""
+    outcomes = [e503(), aiohttp.ClientConnectionError(), None]
+    waits: list[float] = []
+
+    class FakeBot:
+        def __init__(self, _config) -> None:
+            pass
+
+        def run(self, *_args, **_kwargs) -> None:
+            outcome = outcomes.pop(0)
+            if outcome is not None:
+                raise outcome
+
+    real = main_module.SysfoxBot, main_module.time
+    main_module.SysfoxBot, main_module.time = FakeBot, SimpleNamespace(sleep=waits.append)
+    try:
+        check(main_module.main() == 0 and waits == [15, 30], "startup waits out a Discord outage")
+        outcomes[:] = [discord.LoginFailure("bad token")]
+        check(main_module.main() == 1 and len(waits) == 2, "a rejected token stops right away")
+    finally:
+        main_module.SysfoxBot, main_module.time = real
 
 
 async def run() -> None:
@@ -350,6 +577,12 @@ async def run() -> None:
         # the loops can't run without a Discord login.
         await check_retries(notif)
         await check_youtube_backup(notif)
+        await check_outages(notif)
+        await check_feeds()
+        await check_stream_commands(config)
+        await check_giveaways(bot)
+        check_storage()
+        check_startup()
 
     await bot.health_server.stop()
 

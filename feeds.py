@@ -16,12 +16,15 @@ failures before flagging degraded (see config thresholds).
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import aiohttp
 import feedparser
+
+log = logging.getLogger("sysfox")
 
 HELIX = "https://api.twitch.tv/helix"
 OAUTH_TOKEN_URL = "https://id.twitch.tv/oauth2/token"
@@ -91,9 +94,17 @@ class TwitchClient:
             "client_secret": self._client_secret,
             "grant_type": "client_credentials",
         }
-        async with session.post(OAUTH_TOKEN_URL, params=params) as resp:
-            resp.raise_for_status()
-            data = await resp.json()
+        # In the body, not the URL: aiohttp errors print the URL, and those errors
+        # end up in the alert channel. FeedError keeps the rest out of them too.
+        try:
+            async with session.post(OAUTH_TOKEN_URL, data=params) as resp:
+                if resp.status >= 400:
+                    raise FeedError(f"Twitch login returned HTTP {resp.status}")
+                data = await resp.json()
+        except asyncio.TimeoutError as exc:
+            raise FeedError("Twitch login timed out") from exc
+        except aiohttp.ClientError as exc:
+            raise FeedError(f"Twitch login network error: {type(exc).__name__}") from exc
         self._token = data["access_token"]
         self._token_expiry = time.time() + int(data.get("expires_in", 3600))
 
@@ -103,16 +114,25 @@ class TwitchClient:
     ) -> dict:
         """GET a Helix endpoint; on 401 (revoked/rotated token) refresh once and retry."""
         await self._ensure_token(session)
-        async with session.get(url, headers=self._headers(), params=params) as resp:
-            if resp.status == 401:
-                await self._ensure_token(session, force=True)
-                async with session.get(
-                    url, headers=self._headers(), params=params
-                ) as retry:
-                    retry.raise_for_status()
-                    return await retry.json()
-            resp.raise_for_status()
-            return await resp.json()
+        try:
+            async with session.get(url, headers=self._headers(), params=params) as resp:
+                if resp.status == 401:
+                    await self._ensure_token(session, force=True)
+                    async with session.get(
+                        url, headers=self._headers(), params=params
+                    ) as retry:
+                        return await self._read(retry)
+                return await self._read(resp)
+        except asyncio.TimeoutError as exc:
+            raise FeedError("Twitch API timed out") from exc
+        except aiohttp.ClientError as exc:
+            raise FeedError(f"Twitch API network error: {type(exc).__name__}") from exc
+
+    @staticmethod
+    async def _read(resp: aiohttp.ClientResponse) -> dict:
+        if resp.status >= 400:
+            raise FeedError(f"Twitch API returned HTTP {resp.status}")
+        return await resp.json()
 
     async def _ensure_broadcaster_id(self, session: aiohttp.ClientSession) -> str:
         if self._broadcaster_id:
@@ -121,7 +141,7 @@ class TwitchClient:
         data = await self._get_json(session, f"{HELIX}/users", params={"login": self._login})
         entries = data.get("data", [])
         if not entries:
-            raise RuntimeError(f"Twitch user not found: {self._login}")
+            raise FeedError(f"Twitch user not found: {self._login}")
         self._broadcaster_id = entries[0]["id"]
         return self._broadcaster_id
 
@@ -163,11 +183,13 @@ class TwitchClient:
         return None
 
     async def get_recent_clips(
-        self, session: aiohttp.ClientSession, *, first: int = 10
+        self, session: aiohttp.ClientSession, *, first: int = 100
     ) -> list[Clip]:
+        """Clips from the last 24 hours, newest first."""
         broadcaster_id = await self._ensure_broadcaster_id(session)
         await self._ensure_token(session)
-        # Clips created in the last 24h, newest first.
+        # Twitch lists the most viewed clips first, so a small page would hide
+        # brand new ones on a busy day. Ask for the most it allows, sort below.
         started = time.strftime(
             "%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 24 * 3600)
         )
@@ -192,6 +214,7 @@ class TwitchClient:
                     created_at=c.get("created_at", ""),
                 )
             )
+        clips.sort(key=lambda c: c.created_at, reverse=True)
         return clips
 
 
@@ -344,16 +367,26 @@ class YouTubeClient:
 
     async def _is_short(self, session: aiohttp.ClientSession, video_id: str) -> bool:
         """A video is a Short if its /shorts/ URL resolves without redirecting to
-        /watch. This probe can 404/throttle from datacenter IPs; when uncertain we
-        default to treating it as a normal video so a notification is never lost.
+        /watch. This probe can 404/throttle from datacenter IPs, so an unclear
+        answer is retried. If it stays unclear we treat it as a normal video so a
+        notification is never lost.
         """
         url = f"https://www.youtube.com/shorts/{video_id}"
         headers = {"User-Agent": "Mozilla/5.0 (compatible; SYSFOX/1.0)"}
-        try:
-            async with session.get(
-                url, headers=headers, allow_redirects=False
-            ) as resp:
-                # 200 -> genuine Short. 3xx -> redirected to /watch (long-form).
-                return resp.status == 200
-        except aiohttp.ClientError:
-            return False
+        for delay in (*FEED_RETRY_DELAYS, None):
+            try:
+                async with session.get(
+                    url, headers=headers, allow_redirects=False
+                ) as resp:
+                    if resp.status == 200:
+                        return True
+                    location = resp.headers.get("Location", "")
+                    if 300 <= resp.status < 400 and "/watch" in location.split("?")[0]:
+                        return False
+                    answer = f"HTTP {resp.status} {location.split('?')[0]}".strip()
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                answer = type(exc).__name__
+            if delay is not None:
+                await asyncio.sleep(delay)
+        log.warning("Can't tell if %s is a Short (%s), treating it as a video", video_id, answer)
+        return False

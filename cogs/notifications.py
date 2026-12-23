@@ -16,9 +16,8 @@ threshold because its RSS feed 404s intermittently from datacenter IPs.
 
 from __future__ import annotations
 
-import asyncio
+import functools
 import logging
-import secrets
 import time
 from datetime import datetime, time as dtime, timezone
 
@@ -32,6 +31,7 @@ except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore[assignment]
 
 import branding
+import resilience
 from config import Config
 from feeds import Clip, FeedError, Stream, TwitchClient, Video, YouTubeClient
 from health import HealthTracker
@@ -54,9 +54,6 @@ BACKUP_TEST_INTERVAL = 20 * 3600
 # Uploads older than this are never pinged. The RSS feed and the API don't always
 # list the same videos, so an old one the bot has never seen can turn up.
 MAX_UPLOAD_AGE = 7 * 86400
-# Waits between tries when Discord answers a post with a 503. discord.py retries
-# 500, 502, 504 and 524 by itself but raises on the first 503.
-POST_RETRY_DELAYS = (2, 5, 10)
 
 
 def _parse_ts(value: str) -> datetime | None:
@@ -66,11 +63,32 @@ def _parse_ts(value: str) -> datetime | None:
         return None
 
 
+def _error_text(exc: Exception) -> str:
+    """Error text that is safe to post. FeedErrors are written for that; anything
+    else could contain request details, so only its type is shown."""
+    return str(exc) if isinstance(exc, FeedError) else type(exc).__name__
+
+
 def _fmt_duration(seconds: float) -> str:
     seconds = max(0, int(seconds))
     hours, rem = divmod(seconds, 3600)
     minutes = rem // 60
     return f"{hours}h {minutes}m" if hours else f"{minutes}m"
+
+
+def _never_die(loop_body):
+    """discord.py stops a loop for good when its body raises something it doesn't
+    know. Log it, say so in the alert channel, and let the next run try again."""
+
+    @functools.wraps(loop_body)
+    async def wrapper(self: "NotificationsCog") -> None:
+        try:
+            await loop_body(self)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("%s failed", loop_body.__name__)
+            await self._loop_crashed(loop_body.__name__, exc)
+
+    return wrapper
 
 
 def _digest_time(config: Config) -> dtime:
@@ -100,10 +118,12 @@ class NotificationsCog(commands.Cog):
         self._post_alerted: dict[int, float] = {}
         self._last_warning: dict[str, float] = {}
         self._warned: dict[str, bool] = {}
+        self._crash_alerted: dict[str, float] = {}
 
         # Live-post bookkeeping (in memory; started_at/peak live in state).
         self._last_live_edit = 0.0
         self._offline_streak = 0
+        self._offline_since = 0.0
         # Last ended stream, so a quick reconnect can reuse its post:
         # (message_id, ended_monotonic, meta)
         self._last_ended: tuple[int, float, dict] | None = None
@@ -170,64 +190,66 @@ class NotificationsCog(commands.Cog):
         if channel is None:
             log.warning("Notification channel %s not found", channel_id)
             return None
-        # Same nonce on every try: if a "failed" try did go through, Discord hands
-        # back that message instead of posting (and pinging) a second time.
-        nonce = secrets.token_hex(12)
-        delays = iter(POST_RETRY_DELAYS)
         try:
-            while True:
-                try:
-                    msg = await channel.send(
-                        content=f"<@&{role_id}>",
-                        embed=embed,
-                        allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False),
-                        nonce=nonce,
-                    )
-                    break
-                except discord.DiscordServerError as exc:
-                    delay = next(delays, None)
-                    if exc.status != 503 or delay is None:
-                        raise
-                    log.info("Discord returned 503 for channel %s, retrying in %ss", channel_id, delay)
-                    await asyncio.sleep(delay)
+            msg = await resilience.send(
+                channel,
+                content=f"<@&{role_id}>",
+                embed=embed,
+                allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False),
+            )
             label = self._ping_labels.get(channel_id, "Other")
             self._pings[label] = self._pings.get(label, 0) + 1
             return msg
-        except discord.HTTPException as exc:
-            log.warning("Could not post in channel %s: %s", channel_id, exc)
+        except resilience.DISCORD_ERRORS as exc:
+            log.warning("Could not post in channel %s: %s", channel_id, resilience.describe(exc))
             await self._post_failure_alert(channel_id, exc)
             return None
 
-    async def _post_failure_alert(self, channel_id: int, exc: discord.HTTPException) -> None:
+    async def _post_failure_alert(self, channel_id: int, exc: Exception) -> None:
         """At most one alert per channel per hour."""
         now = time.monotonic()
         if now - self._post_alerted.get(channel_id, -1e9) < 3600:
             return
-        self._post_alerted[channel_id] = now
-        if isinstance(exc, discord.Forbidden):
-            hint = "Check SYSFOX's permissions in that channel. I'll keep retrying."
-        elif exc.status >= 500:
-            hint = "That's a problem on Discord's side, nothing to fix here. I'll keep retrying."
-        else:
-            hint = "I'll keep retrying."
-        await self._safe_alert(
+        sent = await self._safe_alert(
             branding.dialog(
                 "⚠ Post Failed",
-                f"Couldn't post in <#{channel_id}>: `{exc.status} {str(exc.text)[:200]}`\n"
-                + hint,
+                f"Couldn't post in <#{channel_id}>: `{resilience.describe(exc)}`\n"
+                f"{resilience.hint(exc)} I'll keep retrying.",
                 color=branding.YELLOW,
             )
         )
+        if sent:
+            self._post_alerted[channel_id] = now
 
-    async def _safe_alert(self, embed: discord.Embed) -> None:
+    async def _loop_crashed(self, name: str, exc: Exception) -> None:
+        """A bug or a surprise answer broke one run of a loop. At most one alert
+        per loop per 6 hours; the full error is in the log."""
+        now = time.monotonic()
+        if now - self._crash_alerted.get(name, -1e9) < self.ALERT_COOLDOWN:
+            return
+        sent = await self._safe_alert(
+            branding.dialog(
+                "⚠ Unexpected Error",
+                f"`{name}` hit a `{type(exc).__name__}`. It will run again as usual, and the "
+                "bot-hosting.net console has the details.",
+                color=branding.YELLOW,
+            )
+        )
+        if sent:
+            self._crash_alerted[name] = now
+
+    async def _safe_alert(self, embed: discord.Embed) -> bool:
+        """Post in the alert channel. Never raises; False means it didn't go out."""
         alert_channel = self._channel(self.config.alert_channel_id)
         if alert_channel is None:
-            return
+            return False
         try:
-            await alert_channel.send(embed=embed)
-            self._alerts_sent += 1
-        except discord.HTTPException as exc:
-            log.warning("Could not post alert: %s", exc)
+            await resilience.send(alert_channel, embed=embed)
+        except resilience.DISCORD_ERRORS as exc:
+            log.warning("Could not post alert: %s", resilience.describe(exc))
+            return False
+        self._alerts_sent += 1
+        return True
 
     # A loop that keeps flapping (degrade -> recover -> degrade) only gets one
     # warning per ALERT_COOLDOWN, and a recovery note only follows a warning
@@ -256,11 +278,15 @@ class NotificationsCog(commands.Cog):
                 )
                 await self._safe_alert(embed)
         else:
-            newly_degraded = loop_health.record_failure(error)
+            loop_health.record_failure(error)
             now = time.monotonic()
-            if newly_degraded and now - self._last_warning.get(name, -1e9) >= self.ALERT_COOLDOWN:
-                self._last_warning[name] = now
-                self._warned[name] = True
+            # Checked on every failure, not just the one that crosses the
+            # threshold, so a warning that couldn't be posted is tried again.
+            if (
+                loop_health.degraded
+                and not self._warned.get(name, False)
+                and now - self._last_warning.get(name, -1e9) >= self.ALERT_COOLDOWN
+            ):
                 embed = branding.dialog(
                     "⚠ System Warning",
                     f"`{loop_health.name}` has failed "
@@ -268,7 +294,9 @@ class NotificationsCog(commands.Cog):
                     f"```{error[:300]}```",
                     color=branding.YELLOW,
                 )
-                await self._safe_alert(embed)
+                if await self._safe_alert(embed):
+                    self._last_warning[name] = now
+                    self._warned[name] = True
 
     # --- embed builders (reused by /testnotify) -----------------------------
     def live_embed(self, stream: Stream, *, peak: int | None = None) -> discord.Embed:
@@ -348,7 +376,10 @@ class NotificationsCog(commands.Cog):
         """Return (message_id, meta) to reuse if this 'new' stream is really a
         reconnect: either the previous stream hasn't been marked ended yet, or
         it ended within RECONNECT_GRACE."""
-        if current_id is not None and self.state.live_message_id is not None:
+        # Offline for longer than the grace period but still tracked means the
+        # "stream ended" edit kept failing. This is a new stream, so ping for it.
+        stale = self._offline_streak > 0 and time.time() - self._offline_since > RECONNECT_GRACE
+        if current_id is not None and self.state.live_message_id is not None and not stale:
             return self.state.live_message_id, self.state.live_meta
         if self._last_ended is not None:
             msg_id, ended_at, meta = self._last_ended
@@ -368,11 +399,13 @@ class NotificationsCog(commands.Cog):
 
     async def _edit_live_post(
         self, embed: discord.Embed, *, clear_ping: bool = False, restore_ping: bool = False
-    ) -> None:
+    ) -> bool:
+        """False means Discord is having trouble and the same edit is worth
+        another go. True means it worked, or never will."""
         channel = self._channel(self.config.live_channel_id)
         msg_id = self.state.live_message_id
         if channel is None or msg_id is None or not hasattr(channel, "get_partial_message"):
-            return
+            return True
         try:
             kwargs = {"embed": embed}
             if clear_ping:
@@ -381,18 +414,22 @@ class NotificationsCog(commands.Cog):
                 # Editing a mention back in does not ping anyone again.
                 kwargs["content"] = f"<@&{self.config.live_role_id}>"
                 kwargs["allowed_mentions"] = discord.AllowedMentions.none()
-            await channel.get_partial_message(msg_id).edit(**kwargs)
+            message = channel.get_partial_message(msg_id)
+            await resilience.with_retry(lambda: message.edit(**kwargs), "Go-live post edit")
         except (discord.NotFound, discord.Forbidden):
             pass  # post was deleted or we lost access; nothing to update
-        except discord.HTTPException as exc:
-            log.warning("Could not edit go-live post: %s", exc)
+        except resilience.DISCORD_ERRORS as exc:
+            log.warning("Could not edit go-live post: %s", resilience.describe(exc))
+            return not resilience.is_outage(exc)
+        return True
 
     @tasks.loop(seconds=60)
+    @_never_die
     async def live_loop(self) -> None:
         try:
             stream = await self.twitch.get_live_stream(self.session)
         except Exception as exc:  # noqa: BLE001 - loops must never die
-            await self._report(self.h_live, ok=False, error=repr(exc))
+            await self._report(self.h_live, ok=False, error=_error_text(exc))
             return
 
         await self._report(self.h_live, ok=True)
@@ -453,6 +490,8 @@ class NotificationsCog(commands.Cog):
 
         elif current_id is not None:
             # Looks offline. Wait a few polls so an API blip can't end the stream.
+            if self._offline_streak == 0:
+                self._offline_since = time.time()
             self._offline_streak += 1
             if self._offline_streak < OFFLINE_POLLS_TO_END:
                 return
@@ -463,12 +502,11 @@ class NotificationsCog(commands.Cog):
             except Exception as exc:  # noqa: BLE001 - VOD link is a nice-to-have
                 log.info("No VOD link for stream %s: %s", current_id, exc)
             # It actually went offline at the first of the offline polls.
-            ended_at = datetime.fromtimestamp(
-                time.time() - (OFFLINE_POLLS_TO_END - 1) * self.config.poll_interval_live, timezone.utc
-            )
-            await self._edit_live_post(
+            ended_at = datetime.fromtimestamp(self._offline_since, timezone.utc)
+            if not await self._edit_live_post(
                 self.ended_embed(meta=meta, vod_url=vod_url, ended_at=ended_at), clear_ping=True
-            )
+            ):
+                return  # keep tracking it, or the post would say LIVE forever
             msg_id = self.state.live_message_id
             if msg_id is not None:
                 self._last_ended = (msg_id, time.monotonic(), dict(meta))
@@ -478,11 +516,12 @@ class NotificationsCog(commands.Cog):
 
     # --- CLIPS loop ---------------------------------------------------------
     @tasks.loop(seconds=300)
+    @_never_die
     async def clips_loop(self) -> None:
         try:
             clips = await self.twitch.get_recent_clips(self.session)
         except Exception as exc:  # noqa: BLE001
-            await self._report(self.h_clips, ok=False, error=repr(exc))
+            await self._report(self.h_clips, ok=False, error=_error_text(exc))
             return
 
         await self._report(self.h_clips, ok=True)
@@ -506,6 +545,7 @@ class NotificationsCog(commands.Cog):
 
     # --- YOUTUBE loop -------------------------------------------------------
     @tasks.loop(seconds=300)
+    @_never_die
     async def youtube_loop(self) -> None:
         try:
             primed = self.state.is_primed("youtube")
@@ -516,7 +556,7 @@ class NotificationsCog(commands.Cog):
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("YouTube poll failed: %s", exc)
-            await self._report(self.h_youtube, ok=False, error=str(exc) or type(exc).__name__)
+            await self._report(self.h_youtube, ok=False, error=_error_text(exc))
             return
 
         await self._report(self.h_youtube, ok=True)
@@ -625,14 +665,15 @@ class NotificationsCog(commands.Cog):
         return embed
 
     @tasks.loop(time=dtime(hour=9))
+    @_never_die
     async def digest_loop(self) -> None:
         channel = self._channel(self.config.alert_channel_id)
         if channel is None:
             return
         try:
-            await channel.send(embed=self.build_digest())
-        except discord.HTTPException as exc:
-            log.warning("Could not post daily digest: %s", exc)
+            await resilience.send(channel, embed=self.build_digest())
+        except resilience.DISCORD_ERRORS as exc:
+            log.warning("Could not post daily digest: %s", resilience.describe(exc))
             return
         self._reset_stats()
 

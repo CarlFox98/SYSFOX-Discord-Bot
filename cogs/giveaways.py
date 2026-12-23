@@ -34,7 +34,6 @@ Settings (environment variables, all optional, defaults fit Neo's Den):
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import secrets
@@ -47,6 +46,8 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import branding
+import resilience
+from storage import load_json, save_json
 
 try:  # zoneinfo needs tz data; fall back to UTC math if it's missing
     from zoneinfo import ZoneInfo
@@ -101,22 +102,12 @@ class GiveawayStore:
         self._load()
 
     def _load(self) -> None:
-        if not os.path.exists(self.path):
-            return
-        try:
-            with open(self.path, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                self.data.update(loaded)
-        except (OSError, json.JSONDecodeError):
-            log.exception("Could not read %s, starting empty", self.path)
+        # self.problem is passed on to the giveaway log: a lost file means lost codes.
+        loaded, self.problem = load_json(self.path)
+        self.data.update(loaded)
 
     def save(self) -> None:
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        tmp = f"{self.path}.tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self.data, fh, indent=2)
-        os.replace(tmp, self.path)
+        save_json(self.path, self.data)
 
     @property
     def giveaways(self) -> dict[str, dict[str, Any]]:
@@ -266,6 +257,7 @@ class GiveawaysCog(commands.Cog):
         self.store = GiveawayStore(self.s.path)
         self.lock = asyncio.Lock()
         self._dirty: set[str] = set()  # giveaways whose entry count changed
+        self._autostart_failed_at = -1e9  # last time a failed auto-start was logged
 
     async def cog_load(self) -> None:
         self.tick.start()
@@ -284,12 +276,13 @@ class GiveawaysCog(commands.Cog):
         if ch is None:
             return
         try:
-            await ch.send(
-                f"🎁 `Giveaway` {text}",
+            await resilience.send(
+                ch,
+                content=f"🎁 `Giveaway` {text}",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
-        except discord.HTTPException:
-            log.exception("Could not write to the giveaway log channel")
+        except resilience.DISCORD_ERRORS as exc:
+            log.warning("Could not write to the giveaway log channel: %s", resilience.describe(exc))
 
     def _embed(self, g: dict[str, Any]) -> discord.Embed:
         status = g["status"]
@@ -324,13 +317,16 @@ class GiveawaysCog(commands.Cog):
         if ch is None or not g.get("message_id"):
             return
         try:
-            msg = await ch.fetch_message(g["message_id"])  # type: ignore[attr-defined]
-            await msg.edit(
-                embed=self._embed(g),
-                view=_view(EnterButton(g["id"], disabled=g["status"] != "running")),
+            msg = ch.get_partial_message(g["message_id"])  # type: ignore[attr-defined]
+            await resilience.with_retry(
+                lambda: msg.edit(
+                    embed=self._embed(g),
+                    view=_view(EnterButton(g["id"], disabled=g["status"] != "running")),
+                ),
+                "Giveaway post edit",
             )
-        except discord.HTTPException:
-            log.warning("Could not refresh giveaway post %s", g["id"])
+        except resilience.DISCORD_ERRORS as exc:
+            log.warning("Could not refresh giveaway post %s: %s", g["id"], resilience.describe(exc))
 
     def _new_id(self) -> str:
         while True:
@@ -363,12 +359,19 @@ class GiveawaysCog(commands.Cog):
             "status": "running",
         }
         content = f"<@&{self.s.role_id}> a new giveaway is up!" if ping and self.s.role_id else None
-        msg = await ch.send(
-            content=content,
-            embed=self._embed(g),
-            view=_view(EnterButton(gid)),
-            allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False),
-        )
+        try:
+            msg = await resilience.send(
+                ch,
+                content=content,
+                embed=self._embed(g),
+                view=_view(EnterButton(gid)),
+                allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False),
+            )
+        except resilience.DISCORD_ERRORS as exc:
+            return (
+                f"I couldn't post in <#{self.s.channel_id}>: `{resilience.describe(exc)}`. "
+                f"Nothing was started. {resilience.hint(exc)}"
+            ).strip()
         g["message_id"] = msg.id
         self.store.giveaways[gid] = g
         self.store.save()
@@ -377,17 +380,20 @@ class GiveawaysCog(commands.Cog):
 
     # --- entering ---------------------------------------------------------
     async def handle_enter(self, interaction: discord.Interaction, gid: str) -> None:
+        # Answer Discord first: the lock can be busy for longer than the 3 seconds
+        # a click gets while a draw is being posted.
+        await interaction.response.defer(ephemeral=True, thinking=True)
         member = interaction.user
         async with self.lock:
             g = self.store.get(gid)
             if g is None or g["status"] != "running":
-                await interaction.response.send_message("This giveaway is closed.", ephemeral=True)
+                await interaction.followup.send("This giveaway is closed.", ephemeral=True)
                 return
             if not isinstance(member, discord.Member) or member.bot:
-                await interaction.response.send_message("Only server members can enter.", ephemeral=True)
+                await interaction.followup.send("Only server members can enter.", ephemeral=True)
                 return
             if member.id == g["host_id"]:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     "You're running this one, so you can't enter it.", ephemeral=True
                 )
                 return
@@ -395,14 +401,14 @@ class GiveawaysCog(commands.Cog):
                 g["entrants"].remove(member.id)
                 self.store.save()
                 self._dirty.add(gid)
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     "You've left the giveaway. Press 🎉 again to rejoin.", ephemeral=True
                 )
                 return
             if not joined_long_enough(member.joined_at, self.s.min_days):
                 ready = int(member.joined_at.timestamp()) + self.s.min_days * 86400 if member.joined_at else None
                 when = f" You can enter from <t:{ready}:f>." if ready else ""
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     f"You need to have been in the den for {self.s.min_days} days to enter.{when}",
                     ephemeral=True,
                 )
@@ -410,7 +416,7 @@ class GiveawaysCog(commands.Cog):
             g["entrants"].append(member.id)
             self.store.save()
             self._dirty.add(gid)
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"You're in! 🎉 Winner is drawn <t:{g['ends_at']}:R>. If you win, I'll ping you "
             f"here and DM you a button to claim the prize.",
             ephemeral=True,
@@ -432,17 +438,24 @@ class GiveawaysCog(commands.Cog):
                 break
             except discord.NotFound:
                 g["past_winners"].append(winner)  # gone, never pick again
-            except discord.HTTPException:
+            except resilience.DISCORD_ERRORS:
                 break
 
         ch = self._channel(g["channel_id"])
+        g["announce_id"] = None  # any earlier announcement was for someone else
+        g["dm_ok"] = False
         if winner is None:
             g["status"] = "no_winner"
             g["winner_id"] = None
             self.store.save()
             await self._refresh_post(g)
             if ch is not None:
-                await ch.send(f"The **{g['prize']}** giveaway ended with no eligible entries.")
+                try:
+                    await resilience.send(
+                        ch, content=f"The **{g['prize']}** giveaway ended with no eligible entries."
+                    )
+                except resilience.DISCORD_ERRORS as exc:
+                    log.warning("Could not post the end of %s: %s", g["id"], resilience.describe(exc))
             await self._log(f"`{g['id']}` ended with no eligible winner{reason}")
             return
 
@@ -452,33 +465,49 @@ class GiveawaysCog(commands.Cog):
         self.store.save()
         await self._refresh_post(g)
 
+        announced = await self._announce_winner(g)
+        g["dm_ok"] = await self._dm_winner(g, winner)
+        self.store.save()
+        where = "announced" if announced else "NOT announced in the channel yet, I'll keep trying"
+        await self._log(
+            f"`{g['id']}` winner drawn{reason}: <@{winner}> from {len(eligible_entrants(g))} eligible, "
+            f"{where}. DM {'sent' if g['dm_ok'] else 'failed (they can claim in the channel)'}."
+        )
+
+    async def _announce_winner(self, g: dict[str, Any]) -> bool:
+        """Ping the winner in the channel. The time to claim starts here, so a late
+        announcement doesn't eat into it."""
+        ch = self._channel(g["channel_id"])
+        if ch is None:
+            return False
+        winner = g["winner_id"]
+        deadline = int(time.time()) + self.s.claim_hours * 3600
         text = (
             f"🎉 Congrats <@{winner}>! You won **{g['prize']}**.\n"
-            f"Press **Claim prize** before <t:{g['winner_deadline']}:f> "
-            f"(<t:{g['winner_deadline']}:R>) and I'll send you the code privately. "
+            f"Press **Claim prize** before <t:{deadline}:f> "
+            f"(<t:{deadline}:R>) and I'll send you the code privately. "
             f"If it isn't claimed by then, I'll draw someone else."
         )
-        if ch is not None:
-            try:
-                ann = await ch.send(
-                    text,
-                    view=_view(ClaimButton(g["id"])),
-                    allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
-                )
-                g["announce_id"] = ann.id
-                self.store.save()
-            except discord.HTTPException:
-                log.exception("Could not announce winner for %s", g["id"])
-        dm_ok = await self._dm_winner(g, winner)
-        await self._log(
-            f"`{g['id']}` winner drawn{reason}: <@{winner}> from {len(eligible_entrants(g))} eligible. "
-            f"DM {'sent' if dm_ok else 'failed (they can claim in the channel)'}."
-        )
+        try:
+            ann = await resilience.send(
+                ch,
+                content=text,
+                view=_view(ClaimButton(g["id"])),
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            )
+        except resilience.DISCORD_ERRORS as exc:
+            log.warning("Could not announce the winner of %s: %s", g["id"], resilience.describe(exc))
+            return False
+        g["announce_id"] = ann.id
+        g["winner_deadline"] = deadline
+        self.store.save()
+        return True
 
     async def _dm_winner(self, g: dict[str, Any], winner: int) -> bool:
         try:
             user = self.bot.get_user(winner) or await self.bot.fetch_user(winner)
-            await user.send(
+            await resilience.send(
+                user,
                 embed=branding.dialog(
                     "🎉 You won a giveaway in Neo's Den!",
                     f"**Prize:** {g['prize']}\n"
@@ -490,28 +519,29 @@ class GiveawaysCog(commands.Cog):
                 view=_view(ClaimButton(g["id"])),
             )
             return True
-        except discord.HTTPException:
+        except resilience.DISCORD_ERRORS:
             return False
 
     # --- claiming ---------------------------------------------------------
     async def handle_claim(self, interaction: discord.Interaction, gid: str) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
             g = self.store.get(gid)
             if g is None:
-                await interaction.response.send_message("I can't find that giveaway.", ephemeral=True)
+                await interaction.followup.send("I can't find that giveaway.", ephemeral=True)
                 return
             if interaction.user.id != g.get("winner_id"):
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     "This prize belongs to the winner. Good luck next time! 🍀", ephemeral=True
                 )
                 return
             if g["status"] == "claimed" and g.get("code"):
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     f"Here's your code again: ||`{g['code']}`||", ephemeral=True
                 )
                 return
             if g["status"] != "awaiting_claim" or not g.get("code"):
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     "This prize isn't available anymore. Ask an Admin if you think that's wrong.",
                     ephemeral=True,
                 )
@@ -520,12 +550,19 @@ class GiveawaysCog(commands.Cog):
             g["claimed_at"] = int(time.time())
             self.store.save()
             code = g["code"]
-        await interaction.response.send_message(
-            f"🎁 **{g['prize']}**\nYour code: ||`{code}`||\n"
-            "Only you can see this message. Copy it somewhere safe. Press Claim again "
-            "within a week if you need it again.",
-            ephemeral=True,
-        )
+        try:
+            await resilience.with_retry(
+                lambda: interaction.followup.send(
+                    f"🎁 **{g['prize']}**\nYour code: ||`{code}`||\n"
+                    "Only you can see this message. Copy it somewhere safe. Press Claim again "
+                    "within a week if you need it again.",
+                    ephemeral=True,
+                ),
+                "Prize code",
+            )
+        except resilience.DISCORD_ERRORS as exc:
+            # The claim is saved and pressing Claim again shows the code.
+            log.warning("Could not show the code for %s: %s", g["id"], resilience.describe(exc))
         await self._refresh_post(g)
         await self._close_announcement(g, f"🎉 <@{g['winner_id']}> claimed **{g['prize']}**. Congrats!")
         await self._log(f"`{g['id']}` claimed by <@{g['winner_id']}>")
@@ -535,16 +572,19 @@ class GiveawaysCog(commands.Cog):
         if ch is None or not g.get("announce_id"):
             return
         try:
-            msg = await ch.fetch_message(g["announce_id"])  # type: ignore[attr-defined]
+            msg = ch.get_partial_message(g["announce_id"])  # type: ignore[attr-defined]
             # Leave the button live so the winner can re-show their code for a week.
             keep = g["status"] == "claimed"
-            await msg.edit(
-                content=text,
-                view=_view(ClaimButton(g["id"], disabled=not keep)),
-                allowed_mentions=discord.AllowedMentions.none(),
+            await resilience.with_retry(
+                lambda: msg.edit(
+                    content=text,
+                    view=_view(ClaimButton(g["id"], disabled=not keep)),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                ),
+                "Winner post edit",
             )
-        except discord.HTTPException:
-            pass
+        except resilience.DISCORD_ERRORS as exc:
+            log.warning("Could not update the winner post of %s: %s", g["id"], resilience.describe(exc))
 
     # --- background tick --------------------------------------------------
     @tasks.loop(seconds=60)
@@ -555,8 +595,13 @@ class GiveawaysCog(commands.Cog):
             log.exception("Giveaway tick failed")
 
     async def _tick_once(self) -> None:
+        if self.store.problem:
+            problem, self.store.problem = self.store.problem, ""
+            await self._log(f"⚠️ {problem}. Check any running giveaways and queued codes.")
+
         now = time.time()
         async with self.lock:
+            unannounced = [g for g in self.store.awaiting_claim() if not g.get("announce_id")]
             due = [g for g in self.store.giveaways.values() if g["status"] == "running" and now >= g["ends_at"]]
             expired = [g for g in self.store.awaiting_claim() if now >= (g.get("winner_deadline") or 0)]
             dirty = [self.store.get(gid) for gid in self._dirty]
@@ -576,10 +621,17 @@ class GiveawaysCog(commands.Cog):
                     continue
                 await self._draw_and_announce(g)
 
+        for g in unannounced:
+            async with self.lock:
+                if g["status"] == "awaiting_claim" and not g.get("announce_id"):
+                    await self._announce_winner(g)
+
         for g in expired:
             async with self.lock:
                 if g["status"] != "awaiting_claim" or time.time() < (g.get("winner_deadline") or 0):
                     continue
+                if not g.get("announce_id") and not g.get("dm_ok"):
+                    continue  # they were never told, so they can't have missed it
                 old = g["winner_id"]
                 g["past_winners"].append(old)
                 await self._close_announcement(
@@ -605,19 +657,29 @@ class GiveawaysCog(commands.Cog):
         ):
             return
         async with self.lock:
+            # Both can have changed while waiting for the lock.
+            if not self.store.queue or self.store.running() is not None:
+                return
+            # Only in memory until _start saves it together with the new giveaway,
+            # so a crash or a failed post can't lose the prize and its code.
             item = self.store.queue.pop(0)
+            before = self.store.data.get("last_autostart", "")
             self.store.data["last_autostart"] = month_key
-            self.store.save()
-            result = await self._start(
-                prize=item["prize"], code=item["code"], fine_print=item.get("fine_print", ""),
-                days=item.get("days") or self.s.autostart_days, host_id=item["host_id"],
-            )
+            result: dict[str, Any] | str = "unexpected error, see the bot log"
+            try:
+                result = await self._start(
+                    prize=item["prize"], code=item["code"], fine_print=item.get("fine_print", ""),
+                    days=item.get("days") or self.s.autostart_days, host_id=item["host_id"],
+                )
+            finally:
+                if isinstance(result, str) and self.store.running() is None:
+                    self.store.queue.insert(0, item)
+                    self.store.data["last_autostart"] = before
         if isinstance(result, str):
-            async with self.lock:
-                self.store.queue.insert(0, item)
-                self.store.data["last_autostart"] = ""
-                self.store.save()
-            await self._log(f"auto-start failed: {result}")
+            # It's tried again every minute, so don't log every failure.
+            if time.monotonic() - self._autostart_failed_at >= 6 * 3600:
+                self._autostart_failed_at = time.monotonic()
+                await self._log(f"auto-start failed, I'll keep trying: {result}")
         else:
             await self._log(f"`{result['id']}` was auto-started from the queue")
 
@@ -638,14 +700,14 @@ class GiveawaysCog(commands.Cog):
         self, interaction: discord.Interaction, prize: str, code: str,
         days: app_commands.Range[int, 1, 30] = 3, fine_print: str = "", ping: bool = True,
     ) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
             if self.store.running() is not None:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     "A giveaway is already running. End it first, or use `/giveaway queue`.",
                     ephemeral=True,
                 )
                 return
-            await interaction.response.defer(ephemeral=True, thinking=True)
             result = await self._start(
                 prize=prize.strip(), code=code.strip(), fine_print=fine_print.strip(),
                 days=days, host_id=interaction.user.id, ping=ping,
@@ -670,6 +732,7 @@ class GiveawaysCog(commands.Cog):
         self, interaction: discord.Interaction, prize: str, code: str,
         days: Optional[app_commands.Range[int, 1, 30]] = None, fine_print: str = "",
     ) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
             self.store.queue.append({
                 "prize": prize.strip(), "code": code.strip(), "fine_print": fine_print.strip(),
@@ -677,7 +740,7 @@ class GiveawaysCog(commands.Cog):
             })
             self.store.save()
             pos = len(self.store.queue)
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"Queued **{prize}** at position {pos}. Queued prizes start one per month on day "
             f"{self.s.autostart_day} at {self.s.autostart_hour}:00 ({self.s.tz_name}), whenever "
             f"nothing else is running.",
@@ -733,27 +796,29 @@ class GiveawaysCog(commands.Cog):
 
     @giveaway.command(name="cancel", description="Cancel the running giveaway with no winner.")
     async def cancel_cmd(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
             g = self.store.running()
             if g is None:
-                await interaction.response.send_message("Nothing is running.", ephemeral=True)
+                await interaction.followup.send("Nothing is running.", ephemeral=True)
                 return
             g["status"] = "cancelled"
             g["code"] = None
             self.store.save()
-        await interaction.response.send_message("Cancelled.", ephemeral=True)
+        await interaction.followup.send("Cancelled.", ephemeral=True)
         await self._refresh_post(g)
         await self._log(f"`{g['id']}` cancelled by <@{interaction.user.id}>")
 
     @giveaway.command(name="unqueue", description="Remove a queued prize by its number in /giveaway list.")
     async def unqueue_cmd(self, interaction: discord.Interaction, number: app_commands.Range[int, 1, 50]) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.lock:
             if number > len(self.store.queue):
-                await interaction.response.send_message("There's no prize with that number.", ephemeral=True)
+                await interaction.followup.send("There's no prize with that number.", ephemeral=True)
                 return
             item = self.store.queue.pop(number - 1)
             self.store.save()
-        await interaction.response.send_message(f"Removed **{item['prize']}** from the queue.", ephemeral=True)
+        await interaction.followup.send(f"Removed **{item['prize']}** from the queue.", ephemeral=True)
         await self._log(f"queued prize removed by <@{interaction.user.id}>: **{item['prize']}**")
 
 
