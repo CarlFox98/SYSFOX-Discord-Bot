@@ -20,6 +20,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import branding
+import resilience
 from config import Config
 
 log = logging.getLogger("sysfox")
@@ -33,26 +34,30 @@ class StreamToolsCog(commands.Cog):
     async def _announce(
         self, interaction: discord.Interaction, embed: discord.Embed, ping: bool
     ) -> None:
+        # Answer Discord first. Posting can take longer than the 3 seconds a command
+        # gets, and a "failed" command that did ping invites a second try.
+        await interaction.response.defer(ephemeral=True, thinking=True)
         channel = self.bot.get_channel(self.config.live_channel_id)
         if not isinstance(channel, discord.abc.Messageable):
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "I can't find the go-live channel. Check `LIVE_CHANNEL_ID`.", ephemeral=True
             )
             return
         try:
-            msg = await channel.send(
+            msg = await resilience.send(
+                channel,
                 content=f"<@&{self.config.live_role_id}>" if ping else None,
                 embed=embed,
                 allowed_mentions=discord.AllowedMentions(roles=True, everyone=False, users=False),
             )
-        except discord.HTTPException as exc:
-            await interaction.response.send_message(
-                f"Couldn't post in <#{self.config.live_channel_id}>: `{exc.status}`. "
-                "Check SYSFOX's permissions there.",
+        except resilience.DISCORD_ERRORS as exc:
+            await interaction.followup.send(
+                f"Couldn't post in <#{self.config.live_channel_id}>: `{resilience.describe(exc)}`. "
+                f"{resilience.hint(exc)}",
                 ephemeral=True,
             )
             return
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"Posted in <#{self.config.live_channel_id}>"
             f"{' and pinged Live' if ping else ''}: {msg.jump_url}",
             ephemeral=True,

@@ -13,10 +13,14 @@ seen) so users don't get a burst of stale pings.
 
 from __future__ import annotations
 
-import json
+import logging
 import os
 import threading
 from typing import Any
+
+from storage import load_json, save_json
+
+log = logging.getLogger("sysfox")
 
 
 class State:
@@ -34,23 +38,17 @@ class State:
         self._load()
 
     def _load(self) -> None:
-        if not os.path.exists(self._path):
-            return
-        try:
-            with open(self._path, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                self._data.update(loaded)
-        except (json.JSONDecodeError, OSError):
-            # Corrupt or unreadable state is non-fatal; we start fresh and re-prime.
-            pass
+        # Unreadable state is non-fatal; we start fresh and re-prime.
+        loaded, _problem = load_json(self._path)
+        self._data.update(loaded)
 
     def _flush(self) -> None:
-        os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
-        tmp = f"{self._path}.tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self._data, fh, indent=2)
-        os.replace(tmp, self._path)  # atomic on POSIX
+        try:
+            save_json(self._path, self._data)
+        except OSError:
+            # Full disk or similar. The copy in memory still prevents repeat
+            # pings until the next restart, so keep going.
+            log.exception("Could not save %s", self._path)
 
     # --- seen-item helpers (bounded so the file can't grow forever) ---
     def _remember(self, bucket: str, item_id: str, cap: int = 200) -> None:

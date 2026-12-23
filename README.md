@@ -26,6 +26,8 @@ Windows 98 look.
   the entry rules, draws a random winner, hands them the code privately with a
   Claim button, and rerolls on its own if nobody claims in 48 hours.
 - 🗓️ `/giveaway queue` lines up prizes that auto-start on the 1st of each month.
+- ♻️ If nobody eligible entered, the prize and its code go back in the queue for
+  the next month.
 - 📝 Every step is logged to the mod log. Codes are never logged or posted.
 
 **Keeping an eye on itself**
@@ -59,6 +61,8 @@ main.py                 entry point (boots everything in setup_hook)
 config.py               loads and validates env vars
 branding.py             Win98 palette and embed helpers
 state.py                "already announced" tracking and the live post
+storage.py              crash-safe JSON files
+resilience.py           retries and error text for everything sent to Discord
 health.py               health tracking and the /health server
 feeds.py                Twitch (Helix) and YouTube (RSS, API backup) fetching
 cogs/notifications.py   polling loops, go-live post, alerts, daily report
@@ -177,6 +181,12 @@ python tests/smoke_test.py
   `YOUTUBE_API_KEY` set, a check only fails if the feed *and* the API are down.
   The backup never pings videos published more than 7 days ago, because it can
   list older ones than the feed does.
+- **Discord outages.** Posts, edits and alerts are retried for about 17 seconds.
+  After that, pings, winner announcements, auto-started giveaways and the
+  "stream ended" recap are tried again on a later check. If Discord is down
+  when the bot starts, it keeps trying to connect.
+- **Unreadable data files** are renamed to `<name>.unreadable-<time>` instead of
+  being overwritten, so giveaway codes can still be recovered by hand.
 - **First run priming.** After a fresh deploy, clips and YouTube mark whatever
   is already published as seen, so there's no burst of old pings. The next new
   upload or clip posts normally.
