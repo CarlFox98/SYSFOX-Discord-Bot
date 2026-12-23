@@ -247,6 +247,8 @@ async def check_youtube_backup(notif: NotificationsCog) -> None:
         check("0/1" in report and "HTTP 403" in notif.h_youtube.last_error, "both sources down counts as failed")
         check("test-key" not in notif.h_youtube.last_error, "the key never shows up in an error")
 
+        check("not working" in notif.backup_status(), "and the backup isn't reported as ready")
+
         session = FakeYouTube(200, 403)
         report = await poll(session)
         check("1/1" in report and "🟡" in report and "not working" in report, "a bad key shows up while the feed is fine")

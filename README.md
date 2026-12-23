@@ -175,8 +175,8 @@ python tests/smoke_test.py
   check (up to three if the feed errors), only flags YouTube after about an hour of straight failures
   (`FAIL_THRESHOLD_YOUTUBE`), and logs the rest quietly. With
   `YOUTUBE_API_KEY` set, a check only fails if the feed *and* the API are down.
-- **Old uploads.** A video published more than 7 days ago is never pinged, even
-  if SYSFOX hasn't seen it before.
+  The backup never pings videos published more than 7 days ago, because it can
+  list older ones than the feed does.
 - **First run priming.** After a fresh deploy, clips and YouTube mark whatever
   is already published as seen, so there's no burst of old pings. The next new
   upload or clip posts normally.

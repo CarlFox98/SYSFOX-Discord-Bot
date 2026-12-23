@@ -51,8 +51,9 @@ OFFLINE_POLLS_TO_END = 3
 RECONNECT_GRACE = 15 * 60
 # How often to test the YouTube backup while it isn't needed.
 BACKUP_TEST_INTERVAL = 20 * 3600
-# Uploads older than this are never pinged. The RSS feed and the API don't always
-# list the same videos, so an old one the bot has never seen can turn up.
+BACKUP_RETEST_INTERVAL = 3600  # after a failed test
+# Uploads the backup lists that are older than this are not pinged. It doesn't
+# always list the same videos as the RSS feed, so an old one can turn up.
 MAX_UPLOAD_AGE = 7 * 86400
 # Waits between tries when Discord answers a post with a 503. discord.py retries
 # 500, 502, 504 and 524 by itself but raises on the first 503.
@@ -516,6 +517,8 @@ class NotificationsCog(commands.Cog):
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("YouTube poll failed: %s", exc)
+            if self.youtube.has_backup and isinstance(exc, FeedError):
+                self._backup_error, self._backup_tested_at = str(exc), time.monotonic()
             await self._report(self.h_youtube, ok=False, error=str(exc) or type(exc).__name__)
             return
 
@@ -535,10 +538,12 @@ class NotificationsCog(commands.Cog):
             if self.state.has_seen("seen_videos", video.id):
                 continue
             published = _parse_ts(video.published)
-            if published is not None and time.time() - published.timestamp() > MAX_UPLOAD_AGE:
-                log.info("Not announcing %s: published %s", video.id, video.published)
-                self.state.remember_video(video.id)
-                continue
+            if (
+                self.youtube.used_backup
+                and published is not None
+                and time.time() - published.timestamp() > MAX_UPLOAD_AGE
+            ):
+                continue  # not marked as seen: if it's really new, the feed will list it
             if video.is_short:
                 msg = await self._post(
                     self.config.shorts_channel_id, self.config.shorts_role_id, self.video_embed(video)
@@ -554,8 +559,9 @@ class NotificationsCog(commands.Cog):
     async def _test_backup(self) -> None:
         """Try the YouTube backup about once a day while the feed is healthy."""
         now = time.monotonic()
+        wait = BACKUP_RETEST_INTERVAL if self._backup_error else BACKUP_TEST_INTERVAL
         if not self.youtube.has_backup or (
-            self._backup_tested_at is not None and now - self._backup_tested_at < BACKUP_TEST_INTERVAL
+            self._backup_tested_at is not None and now - self._backup_tested_at < wait
         ):
             return
         self._backup_tested_at = now
