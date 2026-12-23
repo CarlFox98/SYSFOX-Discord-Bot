@@ -259,6 +259,8 @@ async def check_youtube_backup(notif: NotificationsCog) -> None:
         check("0/1" in report and "HTTP 403" in notif.h_youtube.last_error, "both sources down counts as failed")
         check("test-key" not in notif.h_youtube.last_error, "the key never shows up in an error")
 
+        check("not working" in notif.backup_status(), "and the backup isn't reported as ready")
+
         session = FakeYouTube(200, 403)
         report = await poll(session)
         check("1/1" in report and "🟡" in report and "not working" in report, "a bad key shows up while the feed is fine")
@@ -298,6 +300,20 @@ async def check_outages(notif: NotificationsCog) -> None:
         await notif.clips_loop.coro(notif)
         check(len(alerts.sent) == 1 and "Unexpected Error" in alerts.sent[0]["embed"].title,
               "a surprise error doesn't kill a loop, and alerts once")
+
+        def clip(cid: str, age: float) -> feeds.Clip:
+            created = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age))
+            return feeds.Clip(cid, cid, "https://x", "", "someone", created)
+
+        async def clips(_session) -> list:
+            return [clip("fresh", 60), clip("hours old", 9000)]
+
+        notif.twitch.get_recent_clips = clips
+        notif.state._data["primed"].pop("all_clips", None)
+        await notif.clips_loop.coro(notif)
+        await notif.clips_loop.coro(notif)
+        titles = [k["embed"].fields[0].value for k in live.sent]
+        check(titles == ["fresh"], f"upgrading doesn't ping a backlog of clips ({titles})")
 
         alerts.sent.clear()
         alerts.errors = [discord_error(discord.Forbidden, 403)]
@@ -389,11 +405,11 @@ class FakeInteraction:
         self.response = SimpleNamespace(defer=self._defer)
         self.followup = SimpleNamespace(send=self._send)
 
-    async def _defer(self, **_kwargs) -> None:
-        self.deferred = True
+    async def _defer(self, *, ephemeral: bool = False, **_kwargs) -> None:
+        self.deferred = ephemeral
 
-    async def _send(self, text: str, **_kwargs) -> None:
-        assert self.deferred, "replied before deferring"
+    async def _send(self, text: str, *, ephemeral: bool = False, **_kwargs) -> None:
+        assert self.deferred and ephemeral, "replied before deferring, or in public"
         self.replies.append(text)
 
 
@@ -412,6 +428,14 @@ async def check_giveaways(bot: SysfoxBot) -> None:
     cog.s.autostart_day, cog.s.autostart_hour = 1, 0
     post, log_ch, dm = FakeChannel(), FakeChannel(), FakeChannel()
     cog._channel = lambda cid: log_ch if cid == cog.s.log_channel_id else post
+
+    cog.store.problem = "smoke.json could not be read"
+    log_ch.errors = [discord_error(discord.Forbidden, 403)]
+    await cog._tick_once()
+    check(bool(cog.store.problem), "a lost data file warning is kept until it's posted")
+    await cog._tick_once()
+    check(not cog.store.problem and len(log_ch.sent) == 2, "and posted once")
+    log_ch.sent.clear()
 
     cog.store.queue.append({"prize": "Game", "code": "CODE", "host_id": 1, "days": 1})
     cog.store.save()

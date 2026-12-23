@@ -270,11 +270,12 @@ class GiveawaysCog(commands.Cog):
         ch = self.bot.get_channel(cid)
         return ch if isinstance(ch, discord.abc.Messageable) else None
 
-    async def _log(self, text: str) -> None:
+    async def _log(self, text: str) -> bool:
+        """Never raises; False means it didn't reach the log channel."""
         log.info("giveaway: %s", text)
         ch = self._channel(self.s.log_channel_id)
         if ch is None:
-            return
+            return False
         try:
             await resilience.send(
                 ch,
@@ -283,6 +284,8 @@ class GiveawaysCog(commands.Cog):
             )
         except resilience.DISCORD_ERRORS as exc:
             log.warning("Could not write to the giveaway log channel: %s", resilience.describe(exc))
+            return False
+        return True
 
     def _embed(self, g: dict[str, Any]) -> discord.Embed:
         status = g["status"]
@@ -596,8 +599,9 @@ class GiveawaysCog(commands.Cog):
 
     async def _tick_once(self) -> None:
         if self.store.problem:
-            problem, self.store.problem = self.store.problem, ""
-            await self._log(f"⚠️ {problem}. Check any running giveaways and queued codes.")
+            text = f"⚠️ {self.store.problem}. Check any running giveaways and queued codes."
+            if await self._log(text):
+                self.store.problem = ""
 
         now = time.time()
         async with self.lock:

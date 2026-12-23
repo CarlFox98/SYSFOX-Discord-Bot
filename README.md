@@ -177,8 +177,8 @@ python tests/smoke_test.py
   check (up to three if the feed errors), only flags YouTube after about an hour of straight failures
   (`FAIL_THRESHOLD_YOUTUBE`), and logs the rest quietly. With
   `YOUTUBE_API_KEY` set, a check only fails if the feed *and* the API are down.
-- **Old uploads.** A video published more than 7 days ago is never pinged, even
-  if SYSFOX hasn't seen it before.
+  The backup never pings videos published more than 7 days ago, because it can
+  list older ones than the feed does.
 - **Discord outages.** Posts, edits and alerts are retried for about 17 seconds.
   After that, pings, winner announcements, auto-started giveaways and the
   "stream ended" recap are tried again on a later check. If Discord is down
